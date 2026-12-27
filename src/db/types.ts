@@ -76,6 +76,43 @@ export interface TtlSnapshot {
   checkedAt: string;
 }
 
+export type ActionKind = "extend" | "restore";
+export type ActionStatus =
+  "unsigned_built" | "dry_run" | "submitted" | "confirmed" | "failed" | "guardrail_blocked";
+
+export interface AutopilotAction {
+  id: string;
+  network: StellarNetwork;
+  kind: ActionKind;
+  status: ActionStatus;
+  keyCount: number;
+  targetIds: string[];
+  txHash: string | null;
+  feeStroops: number | null;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface CreateActionInput {
+  network: StellarNetwork;
+  kind: ActionKind;
+  status: ActionStatus;
+  keyCount: number;
+  targetIds: string[];
+  txHash?: string | null;
+  feeStroops?: number | null;
+  reason?: string | null;
+}
+
+export interface SpendRecord {
+  id: string;
+  network: StellarNetwork;
+  utcDate: string;
+  feeStroops: number;
+  txHash: string | null;
+  createdAt: string;
+}
+
 /**
  * Storage abstraction implemented by SQLite (default) and planned PostgreSQL adapter.
  */
@@ -105,6 +142,17 @@ export interface AutopilotRepository {
   // Snapshots
   recordSnapshot(input: Omit<TtlSnapshot, "id" | "checkedAt">): TtlSnapshot;
   listSnapshots(targetId: string, limit?: number): TtlSnapshot[];
+
+  // Actions & Spend Ledger
+  recordAction(input: CreateActionInput): AutopilotAction;
+  listActions(limit?: number): AutopilotAction[];
+  recordSpend(input: {
+    network: StellarNetwork;
+    feeStroops: number;
+    txHash?: string | null;
+    utcDate?: string;
+  }): SpendRecord;
+  getDailySpendStroops(network: StellarNetwork, utcDate?: string): number;
 
   // Lifecycle
   ping(): boolean;

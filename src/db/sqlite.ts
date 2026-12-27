@@ -3,11 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type {
+  AutopilotAction,
   AutopilotRepository,
+  CreateActionInput,
   CreatePolicyInput,
   CreateTargetInput,
   ListTargetsFilter,
   Policy,
+  SpendRecord,
   TtlSnapshot,
   UpdatePolicyInput,
   WatchTarget,
@@ -53,6 +56,38 @@ interface SnapshotRow {
   ledgers_remaining: number | null;
   status: TtlSnapshot["status"];
   checked_at: string;
+}
+
+interface ActionRow {
+  id: string;
+  network: AutopilotAction["network"];
+  kind: AutopilotAction["kind"];
+  status: AutopilotAction["status"];
+  key_count: number;
+  target_ids_json: string;
+  tx_hash: string | null;
+  fee_stroops: number | null;
+  reason: string | null;
+  created_at: string;
+}
+
+function mapAction(row: ActionRow): AutopilotAction {
+  return {
+    id: row.id,
+    network: row.network,
+    kind: row.kind,
+    status: row.status,
+    keyCount: row.key_count,
+    targetIds: JSON.parse(row.target_ids_json) as string[],
+    txHash: row.tx_hash,
+    feeStroops: row.fee_stroops,
+    reason: row.reason,
+    createdAt: row.created_at,
+  };
+}
+
+function currentUtcDate(): string {
+  return new Date().toISOString().slice(0, 10);
 }
 
 function mapPolicy(row: PolicyRow): Policy {
@@ -164,6 +199,32 @@ export class SqliteRepository implements AutopilotRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_snapshots_target_checked ON ttl_snapshots(target_id, checked_at DESC);
+
+      CREATE TABLE IF NOT EXISTS actions (
+        id TEXT PRIMARY KEY,
+        network TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        key_count INTEGER NOT NULL,
+        target_ids_json TEXT NOT NULL,
+        tx_hash TEXT,
+        fee_stroops INTEGER,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_actions_created ON actions(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS spend_ledger (
+        id TEXT PRIMARY KEY,
+        network TEXT NOT NULL,
+        utc_date TEXT NOT NULL,
+        fee_stroops INTEGER NOT NULL,
+        tx_hash TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_spend_network_date ON spend_ledger(network, utc_date);
     `);
   }
 
@@ -370,6 +431,82 @@ export class SqliteRepository implements AutopilotRepository {
       .prepare("SELECT * FROM ttl_snapshots WHERE target_id = ? ORDER BY checked_at DESC LIMIT ?")
       .all(targetId, limit) as SnapshotRow[];
     return rows.map(mapSnapshot);
+  }
+
+  recordAction(input: CreateActionInput): AutopilotAction {
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO actions (
+          id, network, kind, status, key_count, target_ids_json, tx_hash, fee_stroops, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.network,
+        input.kind,
+        input.status,
+        input.keyCount,
+        JSON.stringify(input.targetIds),
+        input.txHash ?? null,
+        input.feeStroops ?? null,
+        input.reason ?? null,
+        createdAt,
+      );
+    return {
+      id,
+      network: input.network,
+      kind: input.kind,
+      status: input.status,
+      keyCount: input.keyCount,
+      targetIds: input.targetIds,
+      txHash: input.txHash ?? null,
+      feeStroops: input.feeStroops ?? null,
+      reason: input.reason ?? null,
+      createdAt,
+    };
+  }
+
+  listActions(limit = 50): AutopilotAction[] {
+    const rows = this.db
+      .prepare("SELECT * FROM actions ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as ActionRow[];
+    return rows.map(mapAction);
+  }
+
+  recordSpend(input: {
+    network: AutopilotAction["network"];
+    feeStroops: number;
+    txHash?: string | null;
+    utcDate?: string;
+  }): SpendRecord {
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const utcDate = input.utcDate ?? currentUtcDate();
+    this.db
+      .prepare(
+        `INSERT INTO spend_ledger (id, network, utc_date, fee_stroops, tx_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.network, utcDate, input.feeStroops, input.txHash ?? null, createdAt);
+    return {
+      id,
+      network: input.network,
+      utcDate,
+      feeStroops: input.feeStroops,
+      txHash: input.txHash ?? null,
+      createdAt,
+    };
+  }
+
+  getDailySpendStroops(network: AutopilotAction["network"], utcDate = currentUtcDate()): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(fee_stroops), 0) AS total FROM spend_ledger WHERE network = ? AND utc_date = ?",
+      )
+      .get(network, utcDate) as { total: number };
+    return row.total;
   }
 
   ping(): boolean {

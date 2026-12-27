@@ -4,7 +4,9 @@ Soroban TTL & State Archival Autopilot — monitor contract and ledger entry exp
 
 > Companion project to [`stellar-footprint-engine`](https://github.com/Mossad-esc/stellar-footprint-engine).
 
-## Status: Milestone 2 Complete
+## Status
+
+Core monitoring, polling, transaction building, guardrails, and optional `stellar-footprint-engine` integration are implemented.
 
 - Zod-validated environment configuration (`.env.example`)
 - Repository abstraction (`src/db/types.ts`) with zero-config SQLite backend (`src/db/sqlite.ts`)
@@ -12,8 +14,10 @@ Soroban TTL & State Archival Autopilot — monitor contract and ledger entry exp
 - Batched `getLedgerEntries` TTL reader (`src/rpc/ledgerReader.ts`) & background poller (`src/worker/poller.ts`)
 - Soroban contract ID & `LedgerKey` XDR validation and instance key derivation (`src/rpc/keyResolver.ts`)
 - TTL policy evaluation engine (`src/policy/evaluator.ts`)
-- Pluggable `Signer` and `Notifier` interfaces ready for Milestones 3 & 4
-- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
+- Smart footprint batcher (`src/policy/batcher.ts`) & unsigned `ExtendFootprintTTL` / `RestoreFootprint` XDR builder (`src/tx/builder.ts`)
+- Pluggable `Signer` interface with `EnvSecretKeySigner` (`src/tx/signer.ts`), spend guardrails (`src/tx/guardrails.ts`), and `spend_ledger` / `actions` audit tables
+- Optional `FootprintEngineAdapter` (`src/integrations/footprintEngine.ts`) for importing footprints from `stellar-footprint-engine`
+- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/tx/build-extend`, `/api/v1/tx/build-restore`, `/api/v1/actions`, `/api/v1/spend`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
 - OpenAPI 3.1 spec (`openapi.yaml`) and GitHub Actions CI
 
 ## Quickstart

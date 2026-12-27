@@ -53,6 +53,39 @@ paths:
           description: Invalid filter payload
         "401":
           description: Unauthorized
+  /api/v1/tx/build-extend:
+    post:
+      summary: Build an unsigned ExtendFootprintTTL transaction XDR
+      responses:
+        "200":
+          description: Unsigned transaction XDR and audit action ID
+        "400":
+          description: Invalid payload
+  /api/v1/tx/build-restore:
+    post:
+      summary: Build an unsigned RestoreFootprint transaction XDR
+      responses:
+        "200":
+          description: Unsigned transaction XDR and audit action ID
+        "400":
+          description: Invalid payload
+  /api/v1/actions:
+    get:
+      summary: List recent extend/restore actions and audit log entries
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Action audit entries
+  /api/v1/spend:
+    get:
+      summary: Inspect daily XLM spend vs configured caps per network
+      responses:
+        "200":
+          description: Daily spend status and guardrail config
   /api/v1/policies:
     get:
       summary: List TTL policies

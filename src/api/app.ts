@@ -7,12 +7,14 @@ import client from "prom-client";
 import { z } from "zod";
 import type { EnvConfig } from "../config/env";
 import type { AutopilotRepository } from "../db/types";
+import { StrKey } from "@stellar/stellar-sdk";
 import {
   buildContractInstanceKeyXdr,
   isValidContractId,
   isValidLedgerKeyXdr,
 } from "../rpc/keyResolver";
 import type { RpcPool } from "../rpc/pool";
+import { buildExtendFootprintTx, buildRestoreFootprintTx } from "../tx/builder";
 import { logger } from "../utils/logger";
 import { TtlPoller } from "../worker/poller";
 
@@ -90,6 +92,39 @@ const runCheckSchema = z
   .object({
     network: networkSchema.optional(),
     policyId: z.string().uuid().optional(),
+  })
+  .strict();
+
+const buildExtendSchema = z
+  .object({
+    network: networkSchema,
+    sourcePublicKey: z.string().refine((k) => StrKey.isValidEd25519PublicKey(k), {
+      message: "Invalid Stellar Ed25519 public key",
+    }),
+    sequence: z.string().regex(/^\d+$/, "Sequence must be a numeric string"),
+    keyXdrs: z
+      .array(z.string().refine(isValidLedgerKeyXdr, "Invalid LedgerKey XDR"))
+      .min(1)
+      .max(100),
+    extendToLedgers: z.number().int().positive(),
+    feeStroops: z.string().regex(/^\d+$/).optional(),
+    timeoutSeconds: z.number().int().positive().max(3600).optional(),
+  })
+  .strict();
+
+const buildRestoreSchema = z
+  .object({
+    network: networkSchema,
+    sourcePublicKey: z.string().refine((k) => StrKey.isValidEd25519PublicKey(k), {
+      message: "Invalid Stellar Ed25519 public key",
+    }),
+    sequence: z.string().regex(/^\d+$/, "Sequence must be a numeric string"),
+    keyXdrs: z
+      .array(z.string().refine(isValidLedgerKeyXdr, "Invalid LedgerKey XDR"))
+      .min(1)
+      .max(100),
+    feeStroops: z.string().regex(/^\d+$/).optional(),
+    timeoutSeconds: z.number().int().positive().max(3600).optional(),
   })
   .strict();
 
@@ -351,6 +386,95 @@ export function createApp({ config, repo, rpcPool, poller }: AppDependencies): e
       return;
     }
     res.status(204).send();
+  });
+
+  app.post("/api/v1/tx/build-extend", requireApiKey, (req, res, next) => {
+    const parsed = buildExtendSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Invalid build-extend payload",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    try {
+      const built = buildExtendFootprintTx(parsed.data);
+      const action = repo.recordAction({
+        network: parsed.data.network,
+        kind: "extend",
+        status: "unsigned_built",
+        keyCount: built.keyCount,
+        targetIds: [],
+        feeStroops: built.estimatedFeeStroops,
+      });
+      res.json({ success: true, data: { ...built, actionId: action.id } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/api/v1/tx/build-restore", requireApiKey, (req, res, next) => {
+    const parsed = buildRestoreSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Invalid build-restore payload",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    try {
+      const built = buildRestoreFootprintTx(parsed.data);
+      const action = repo.recordAction({
+        network: parsed.data.network,
+        kind: "restore",
+        status: "unsigned_built",
+        keyCount: built.keyCount,
+        targetIds: [],
+        feeStroops: built.estimatedFeeStroops,
+      });
+      res.json({ success: true, data: { ...built, actionId: action.id } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/v1/actions", (req, res) => {
+    const limitRaw = req.query.limit ? Number(req.query.limit) : 50;
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
+    res.json({ success: true, data: repo.listActions(limit) });
+  });
+
+  app.get("/api/v1/spend", (_req, res) => {
+    const dailyCapStroops = Math.floor(config.DAILY_XLM_SPEND_CAP * 10_000_000);
+    const utcDate = new Date().toISOString().slice(0, 10);
+    const networks = ["testnet", "mainnet", "futurenet"] as const;
+    const byNetwork = Object.fromEntries(
+      networks.map((net) => {
+        const spentStroops = repo.getDailySpendStroops(net, utcDate);
+        return [
+          net,
+          {
+            spentStroops,
+            dailyCapStroops,
+            remainingStroops: Math.max(0, dailyCapStroops - spentStroops),
+          },
+        ];
+      }),
+    );
+    res.json({
+      success: true,
+      data: {
+        utcDate,
+        autoSignEnabled: config.AUTO_SIGN_ENABLED,
+        dryRun: config.DRY_RUN,
+        dailyXlmSpendCap: config.DAILY_XLM_SPEND_CAP,
+        maxFeeStroopsPerTx: config.MAX_FEE_STROOPS_PER_TX,
+        networks: byNetwork,
+      },
+    });
   });
 
   // Error handler
