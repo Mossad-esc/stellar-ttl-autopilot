@@ -3,6 +3,7 @@ import request from "supertest";
 import { createApp } from "../api/app";
 import { loadEnv } from "../config/env";
 import { SqliteRepository } from "../db/sqlite";
+import { AlertDispatcher } from "../notifications/dispatcher";
 import { buildContractCodeKeyXdr, buildContractInstanceKeyXdr } from "../rpc/keyResolver";
 import { RpcPool } from "../rpc/pool";
 import { TtlPoller } from "../worker/poller";
@@ -61,9 +62,15 @@ describe("TtlPoller & /api/v1/checks/run", () => {
         ],
       }));
 
-      const poller = new TtlPoller(repo, rpcPool, { intervalMs: 60_000, batchSize: 1 });
+      repo.createChannel({
+        name: "ops-webhook",
+        type: "webhook",
+        config: { url: "https://hooks.example/ttl" },
+      });
+      const dispatcher = new AlertDispatcher(repo);
+      const poller = new TtlPoller(repo, rpcPool, { intervalMs: 60_000, batchSize: 1 }, dispatcher);
       const config = loadEnv({ NODE_ENV: "test", SQLITE_PATH: ":memory:" });
-      const app = createApp({ config, repo, rpcPool, poller });
+      const app = createApp({ config, repo, rpcPool, poller, dispatcher });
 
       const res = await request(app).post("/api/v1/checks/run").send({ network: "testnet" });
       expect(res.status).toBe(200);
@@ -86,6 +93,9 @@ describe("TtlPoller & /api/v1/checks/run", () => {
       const metrics = await request(app).get("/metrics");
       expect(metrics.status).toBe(200);
       expect(metrics.text).toContain("ttl_autopilot_ledgers_remaining");
+
+      // Verify alerts were automatically enqueued for critical + archived targets
+      expect(repo.listDueAlerts(10)).toHaveLength(2);
     } finally {
       repo.close();
     }

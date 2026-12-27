@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { StellarNetwork } from "../config/networks";
 import type {
   AutopilotRepository,
@@ -6,6 +7,7 @@ import type {
   TtlStatus,
   WatchTarget,
 } from "../db/types";
+import type { AlertDispatcher } from "../notifications/dispatcher";
 import { evaluateTtl } from "../policy/evaluator";
 import { readLedgerTtls } from "../rpc/ledgerReader";
 import type { RpcPool } from "../rpc/pool";
@@ -33,6 +35,7 @@ export class TtlPoller {
     private readonly repo: AutopilotRepository,
     private readonly rpcPool: RpcPool,
     private readonly options: TtlPollerOptions,
+    private readonly dispatcher?: AlertDispatcher,
   ) {}
 
   start(): void {
@@ -127,6 +130,31 @@ export class TtlPoller {
             }
             if (evaluation.shouldAutoRestore) {
               summary.autoRestoreCandidates.push(target.id);
+            }
+
+            if (
+              this.dispatcher &&
+              (evaluation.status === "warn" ||
+                evaluation.status === "critical" ||
+                evaluation.status === "archived")
+            ) {
+              const severity = evaluation.status === "warn" ? "warn" : "critical";
+              const label = target.label ?? target.contractId ?? target.id;
+              this.dispatcher.enqueueForAllChannels(
+                {
+                  id: crypto.randomUUID(),
+                  severity,
+                  network: target.network,
+                  targetId: target.id,
+                  contractId: target.contractId,
+                  status: evaluation.status,
+                  ledgersRemaining: evaluation.ledgersRemaining,
+                  estimatedExpiresAt: evaluation.estimatedExpiresAt,
+                  message: `Target "${label}" is ${evaluation.status} (${evaluation.ledgersRemaining ?? 0} ledgers remaining)`,
+                  occurredAt: summary.ranAt,
+                },
+                policy?.cooldownSeconds ?? 3600,
+              );
             }
           }
         } catch (err) {

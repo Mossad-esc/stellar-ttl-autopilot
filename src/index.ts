@@ -14,8 +14,8 @@ const rpcPool = new RpcPool({
   mainnet: getRpcUrlsForNetwork("mainnet", env),
   futurenet: getRpcUrlsForNetwork("futurenet", env),
 });
-const poller = new TtlPoller(repo, rpcPool, { intervalMs: env.POLL_INTERVAL_MS });
 const dispatcher = new AlertDispatcher(repo);
+const poller = new TtlPoller(repo, rpcPool, { intervalMs: env.POLL_INTERVAL_MS }, dispatcher);
 const outboxWorker = new OutboxWorker(dispatcher);
 
 const app = createApp({ config: env, repo, rpcPool, poller, dispatcher });

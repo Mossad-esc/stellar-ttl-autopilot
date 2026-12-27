@@ -170,9 +170,10 @@ export function createApp({
   poller,
   dispatcher,
 }: AppDependencies): express.Express {
-  const activePoller =
-    poller ?? new TtlPoller(repo, rpcPool, { intervalMs: config.POLL_INTERVAL_MS });
   const activeDispatcher = dispatcher ?? new AlertDispatcher(repo);
+  const activePoller =
+    poller ??
+    new TtlPoller(repo, rpcPool, { intervalMs: config.POLL_INTERVAL_MS }, activeDispatcher);
   const app = express();
   const registry = new client.Registry();
   client.collectDefaultMetrics({ register: registry });
