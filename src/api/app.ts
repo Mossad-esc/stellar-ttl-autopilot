@@ -14,6 +14,7 @@ import {
 } from "../rpc/keyResolver";
 import type { RpcPool } from "../rpc/pool";
 import { logger } from "../utils/logger";
+import { TtlPoller } from "../worker/poller";
 
 const networkSchema = z.enum(["testnet", "mainnet", "futurenet"]);
 const statusSchema = z.enum(["unknown", "ok", "warn", "critical", "archived"]);
@@ -85,10 +86,18 @@ const createTargetSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
+const runCheckSchema = z
+  .object({
+    network: networkSchema.optional(),
+    policyId: z.string().uuid().optional(),
+  })
+  .strict();
+
 export interface AppDependencies {
   config: EnvConfig;
   repo: AutopilotRepository;
   rpcPool: RpcPool;
+  poller?: TtlPoller;
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -98,7 +107,9 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function createApp({ config, repo, rpcPool }: AppDependencies): express.Express {
+export function createApp({ config, repo, rpcPool, poller }: AppDependencies): express.Express {
+  const activePoller =
+    poller ?? new TtlPoller(repo, rpcPool, { intervalMs: config.POLL_INTERVAL_MS });
   const app = express();
   const registry = new client.Registry();
   client.collectDefaultMetrics({ register: registry });
@@ -107,6 +118,13 @@ export function createApp({ config, repo, rpcPool }: AppDependencies): express.E
     name: "ttl_autopilot_targets_total",
     help: "Number of watched TTL targets by network and status",
     labelNames: ["network", "status"] as const,
+    registers: [registry],
+  });
+
+  const ledgersRemainingGauge = new client.Gauge({
+    name: "ttl_autopilot_ledgers_remaining",
+    help: "Remaining ledgers before expiration for checked targets",
+    labelNames: ["network", "target_id", "kind"] as const,
     registers: [registry],
   });
 
@@ -149,11 +167,22 @@ export function createApp({ config, repo, rpcPool }: AppDependencies): express.E
 
   app.get("/metrics", async (_req, res) => {
     targetsGauge.reset();
+    ledgersRemainingGauge.reset();
     const targets = repo.listTargets();
     const counts = new Map<string, number>();
     for (const target of targets) {
       const key = `${target.network}:${target.status}`;
       counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (target.lastLedgerChecked !== null) {
+        const remaining =
+          target.liveUntilLedger !== null
+            ? Math.max(0, target.liveUntilLedger - target.lastLedgerChecked)
+            : 0;
+        ledgersRemainingGauge.set(
+          { network: target.network, target_id: target.id, kind: target.kind },
+          remaining,
+        );
+      }
     }
     for (const [key, count] of counts) {
       const [network = "unknown", status = "unknown"] = key.split(":");
@@ -161,6 +190,24 @@ export function createApp({ config, repo, rpcPool }: AppDependencies): express.E
     }
     res.set("Content-Type", registry.contentType);
     res.send(await registry.metrics());
+  });
+
+  app.post("/api/v1/checks/run", requireApiKey, async (req, res, next) => {
+    const parsed = runCheckSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Invalid check filter payload",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    try {
+      const summary = await activePoller.runOnce(parsed.data);
+      res.json({ success: true, data: summary });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get("/api/v1/rpc/status", (_req, res) => {

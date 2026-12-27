@@ -43,6 +43,16 @@ paths:
       responses:
         "200":
           description: RPC pool health by network
+  /api/v1/checks/run:
+    post:
+      summary: Trigger an immediate TTL check across watched targets
+      responses:
+        "200":
+          description: Poll run summary including status counts and action candidates
+        "400":
+          description: Invalid filter payload
+        "401":
+          description: Unauthorized
   /api/v1/policies:
     get:
       summary: List TTL policies

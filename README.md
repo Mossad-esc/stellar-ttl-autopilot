@@ -4,15 +4,16 @@ Soroban TTL & State Archival Autopilot — monitor contract and ledger entry exp
 
 > Companion project to [`stellar-footprint-engine`](https://github.com/Mossad-esc/stellar-footprint-engine).
 
-## Status: Milestone 1 Complete
+## Status: Milestone 2 Complete
 
 - Zod-validated environment configuration (`.env.example`)
 - Repository abstraction (`src/db/types.ts`) with zero-config SQLite backend (`src/db/sqlite.ts`)
 - Multi-network Soroban RPC failover pool with circuit breaking (`src/rpc/pool.ts`)
+- Batched `getLedgerEntries` TTL reader (`src/rpc/ledgerReader.ts`) & background poller (`src/worker/poller.ts`)
 - Soroban contract ID & `LedgerKey` XDR validation and instance key derivation (`src/rpc/keyResolver.ts`)
 - TTL policy evaluation engine (`src/policy/evaluator.ts`)
 - Pluggable `Signer` and `Notifier` interfaces ready for Milestones 3 & 4
-- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics`
+- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
 - OpenAPI 3.1 spec (`openapi.yaml`) and GitHub Actions CI
 
 ## Quickstart
