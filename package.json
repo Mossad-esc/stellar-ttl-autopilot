@@ -8,6 +8,9 @@
     "url": "git+https://github.com/Mossad-esc/stellar-ttl-autopilot.git"
   },
   "main": "dist/index.js",
+  "bin": {
+    "ttl-autopilot": "dist/cli/index.js"
+  },
   "engines": {
     "node": ">=22.12.0"
   },
