@@ -1,0 +1,6 @@
+apiVersion: v2
+name: stellar-ttl-autopilot
+description: Helm chart for deploying the Soroban TTL & State Archival Autopilot service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

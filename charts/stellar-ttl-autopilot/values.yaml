@@ -1,0 +1,42 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/mossad-esc/stellar-ttl-autopilot
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 3010
+
+ingress:
+  enabled: false
+  className: ""
+  hosts: []
+  tls: []
+
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClassName: ""
+
+env:
+  NODE_ENV: production
+  LOG_LEVEL: info
+  DB_DRIVER: sqlite
+  SQLITE_PATH: /app/data/ttl-autopilot.db
+  POLL_INTERVAL_MS: "60000"
+  AUTO_SIGN_ENABLED: "false"
+  DRY_RUN: "true"
+  MAX_FEE_STROOPS_PER_TX: "1000000"
+  DAILY_XLM_SPEND_CAP: "10"
+
+existingSecret: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
