@@ -29,6 +29,13 @@ pnpm install
 pnpm run dev
 ```
 
+Or with Docker Compose:
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
+
 Verify:
 
 ```bash

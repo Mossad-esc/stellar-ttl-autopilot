@@ -1,0 +1,15 @@
+services:
+  ttl-autopilot:
+    build: .
+    ports:
+      - "3010:3010"
+    env_file:
+      - .env
+    environment:
+      SQLITE_PATH: /app/data/ttl-autopilot.db
+    volumes:
+      - ttl-autopilot-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  ttl-autopilot-data:
