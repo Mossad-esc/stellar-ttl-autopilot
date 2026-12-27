@@ -1,5 +1,6 @@
 node_modules/
 dist/
+packages/sdk/dist/
 coverage/
 data/
 *.db
