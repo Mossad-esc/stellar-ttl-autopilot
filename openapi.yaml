@@ -1,0 +1,157 @@
+openapi: 3.1.0
+info:
+  title: Stellar TTL Autopilot API
+  version: 0.1.0
+  description: >
+    Self-hosted Soroban TTL & State Archival Autopilot API for managing
+    expiration policies, watched contract/ledger targets, and RPC pool health.
+servers:
+  - url: http://localhost:3010
+security:
+  - {}
+  - ApiKeyAuth: []
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+paths:
+  /api/v1/health/live:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Service is alive
+  /api/v1/health/ready:
+    get:
+      summary: Readiness probe
+      responses:
+        "200":
+          description: Service and database are ready
+        "503":
+          description: Database unavailable
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      responses:
+        "200":
+          description: Prometheus exposition format
+  /api/v1/rpc/status:
+    get:
+      summary: Inspect per-network RPC pool health
+      responses:
+        "200":
+          description: RPC pool health by network
+  /api/v1/policies:
+    get:
+      summary: List TTL policies
+      responses:
+        "200":
+          description: List of policies
+    post:
+      summary: Create a TTL policy
+      responses:
+        "201":
+          description: Created policy
+        "400":
+          description: Invalid payload
+        "401":
+          description: Unauthorized
+  /api/v1/policies/{id}:
+    get:
+      summary: Get a TTL policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Policy details
+        "404":
+          description: Policy not found
+    patch:
+      summary: Update a TTL policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated policy
+        "404":
+          description: Policy not found
+    delete:
+      summary: Delete a TTL policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          description: Policy not found
+  /api/v1/targets:
+    get:
+      summary: List watched targets
+      parameters:
+        - name: network
+          in: query
+          schema:
+            type: string
+            enum: [testnet, mainnet, futurenet]
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [unknown, ok, warn, critical, archived]
+        - name: policyId
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of watched targets
+    post:
+      summary: Register a contract instance or ledger key target
+      responses:
+        "201":
+          description: Created target
+        "400":
+          description: Invalid target payload
+        "409":
+          description: Target already exists
+  /api/v1/targets/{id}:
+    get:
+      summary: Get a watched target and recent TTL snapshots
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Target details
+        "404":
+          description: Target not found
+    delete:
+      summary: Delete a watched target
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          description: Target not found
