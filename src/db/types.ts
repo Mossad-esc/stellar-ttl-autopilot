@@ -1,4 +1,5 @@
 import type { StellarNetwork } from "../config/networks";
+import type { AlertEvent } from "../notifications/types";
 
 export type TargetKind = "contract_instance" | "contract_code" | "ledger_key";
 export type TargetSource = "manual" | "auto_resolved" | "tx_import";
@@ -113,6 +114,39 @@ export interface SpendRecord {
   createdAt: string;
 }
 
+export type NotificationChannelType = "webhook" | "slack" | "email" | "pagerduty";
+export type AlertOutboxStatus = "pending" | "delivered" | "dead_letter";
+
+export interface NotificationChannel {
+  id: string;
+  name: string;
+  type: NotificationChannelType;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface CreateChannelInput {
+  name: string;
+  type: NotificationChannelType;
+  config: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface AlertOutboxEntry {
+  id: string;
+  channelId: string;
+  dedupKey: string;
+  payload: AlertEvent;
+  status: AlertOutboxStatus;
+  attempts: number;
+  maxRetries: number;
+  lastError: string | null;
+  nextRetryAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /**
  * Storage abstraction implemented by SQLite (default) and planned PostgreSQL adapter.
  */
@@ -153,6 +187,24 @@ export interface AutopilotRepository {
     utcDate?: string;
   }): SpendRecord;
   getDailySpendStroops(network: StellarNetwork, utcDate?: string): number;
+
+  // Notification channels & alert outbox
+  createChannel(input: CreateChannelInput): NotificationChannel;
+  getChannel(id: string): NotificationChannel | null;
+  listChannels(): NotificationChannel[];
+  deleteChannel(id: string): boolean;
+  enqueueAlert(input: {
+    channelId: string;
+    dedupKey: string;
+    payload: AlertEvent;
+    maxRetries: number;
+    cooldownSeconds: number;
+  }): AlertOutboxEntry | null;
+  listDueAlerts(limit?: number): AlertOutboxEntry[];
+  markAlertDelivered(id: string): void;
+  markAlertFailure(id: string, errorMessage: string, backoffMs: number, deadLetter: boolean): void;
+  listDeadLetterAlerts(limit?: number): AlertOutboxEntry[];
+  retryDeadLetterAlert(id: string): AlertOutboxEntry | null;
 
   // Lifecycle
   ping(): boolean;

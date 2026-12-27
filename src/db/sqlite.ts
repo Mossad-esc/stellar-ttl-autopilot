@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import type { AlertEvent } from "../notifications/types";
 import type {
+  AlertOutboxEntry,
   AutopilotAction,
   AutopilotRepository,
   CreateActionInput,
+  CreateChannelInput,
   CreatePolicyInput,
   CreateTargetInput,
   ListTargetsFilter,
+  NotificationChannel,
   Policy,
   SpendRecord,
   TtlSnapshot,
@@ -88,6 +92,56 @@ function mapAction(row: ActionRow): AutopilotAction {
 
 function currentUtcDate(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+interface ChannelRow {
+  id: string;
+  name: string;
+  type: NotificationChannel["type"];
+  config_json: string;
+  enabled: number;
+  created_at: string;
+}
+
+interface OutboxRow {
+  id: string;
+  channel_id: string;
+  dedup_key: string;
+  payload_json: string;
+  status: AlertOutboxEntry["status"];
+  attempts: number;
+  max_retries: number;
+  last_error: string | null;
+  next_retry_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapChannel(row: ChannelRow): NotificationChannel {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    config: JSON.parse(row.config_json) as Record<string, unknown>,
+    enabled: row.enabled === 1,
+    createdAt: row.created_at,
+  };
+}
+
+function mapOutbox(row: OutboxRow): AlertOutboxEntry {
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    dedupKey: row.dedup_key,
+    payload: JSON.parse(row.payload_json) as AlertEvent,
+    status: row.status,
+    attempts: row.attempts,
+    maxRetries: row.max_retries,
+    lastError: row.last_error,
+    nextRetryAt: row.next_retry_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 function mapPolicy(row: PolicyRow): Policy {
@@ -225,6 +279,32 @@ export class SqliteRepository implements AutopilotRepository {
       );
 
       CREATE INDEX IF NOT EXISTS idx_spend_network_date ON spend_ledger(network, utc_date);
+
+      CREATE TABLE IF NOT EXISTS notification_channels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        type TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS alert_outbox (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+        dedup_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 3,
+        last_error TEXT,
+        next_retry_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_outbox_status_retry ON alert_outbox(status, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_outbox_dedup_created ON alert_outbox(dedup_key, created_at DESC);
     `);
   }
 
@@ -507,6 +587,147 @@ export class SqliteRepository implements AutopilotRepository {
       )
       .get(network, utcDate) as { total: number };
     return row.total;
+  }
+
+  createChannel(input: CreateChannelInput): NotificationChannel {
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO notification_channels (id, name, type, config_json, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.type,
+        JSON.stringify(input.config),
+        input.enabled === false ? 0 : 1,
+        createdAt,
+      );
+    const created = this.getChannel(id);
+    if (!created) throw new Error("Failed to read back created channel");
+    return created;
+  }
+
+  getChannel(id: string): NotificationChannel | null {
+    const row = this.db.prepare("SELECT * FROM notification_channels WHERE id = ?").get(id) as
+      ChannelRow | undefined;
+    return row ? mapChannel(row) : null;
+  }
+
+  listChannels(): NotificationChannel[] {
+    const rows = this.db
+      .prepare("SELECT * FROM notification_channels ORDER BY created_at DESC")
+      .all() as ChannelRow[];
+    return rows.map(mapChannel);
+  }
+
+  deleteChannel(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM notification_channels WHERE id = ?").run(id);
+    return res.changes > 0;
+  }
+
+  enqueueAlert(input: {
+    channelId: string;
+    dedupKey: string;
+    payload: AlertEvent;
+    maxRetries: number;
+    cooldownSeconds: number;
+  }): AlertOutboxEntry | null {
+    if (input.cooldownSeconds > 0) {
+      const cutoff = new Date(Date.now() - input.cooldownSeconds * 1000).toISOString();
+      const recent = this.db
+        .prepare(
+          `SELECT id FROM alert_outbox
+           WHERE dedup_key = ? AND created_at >= ?
+           LIMIT 1`,
+        )
+        .get(input.dedupKey, cutoff) as { id: string } | undefined;
+      if (recent) return null;
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO alert_outbox (
+          id, channel_id, dedup_key, payload_json, status, attempts, max_retries, next_retry_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.channelId,
+        input.dedupKey,
+        JSON.stringify(input.payload),
+        input.maxRetries,
+        now,
+        now,
+        now,
+      );
+    const row = this.db.prepare("SELECT * FROM alert_outbox WHERE id = ?").get(id) as OutboxRow;
+    return mapOutbox(row);
+  }
+
+  listDueAlerts(limit = 50): AlertOutboxEntry[] {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM alert_outbox
+         WHERE status = 'pending' AND next_retry_at <= ?
+         ORDER BY created_at ASC
+         LIMIT ?`,
+      )
+      .all(now, limit) as OutboxRow[];
+    return rows.map(mapOutbox);
+  }
+
+  markAlertDelivered(id: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE alert_outbox SET status = 'delivered', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ?",
+      )
+      .run(now, id);
+  }
+
+  markAlertFailure(id: string, errorMessage: string, backoffMs: number, deadLetter: boolean): void {
+    const now = Date.now();
+    const updatedAt = new Date(now).toISOString();
+    const nextRetryAt = new Date(now + backoffMs).toISOString();
+    this.db
+      .prepare(
+        `UPDATE alert_outbox
+         SET status = ?, attempts = attempts + 1, last_error = ?, next_retry_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(deadLetter ? "dead_letter" : "pending", errorMessage, nextRetryAt, updatedAt, id);
+  }
+
+  listDeadLetterAlerts(limit = 50): AlertOutboxEntry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM alert_outbox
+         WHERE status = 'dead_letter'
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as OutboxRow[];
+    return rows.map(mapOutbox);
+  }
+
+  retryDeadLetterAlert(id: string): AlertOutboxEntry | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE alert_outbox
+         SET status = 'pending', attempts = 0, next_retry_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'dead_letter'`,
+      )
+      .run(now, now, id);
+    if (res.changes === 0) return null;
+    const row = this.db.prepare("SELECT * FROM alert_outbox WHERE id = ?").get(id) as OutboxRow;
+    return mapOutbox(row);
   }
 
   ping(): boolean {

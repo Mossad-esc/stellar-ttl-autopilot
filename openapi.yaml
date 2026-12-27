@@ -86,6 +86,67 @@ paths:
       responses:
         "200":
           description: Daily spend status and guardrail config
+  /api/v1/channels:
+    get:
+      summary: List configured notification channels (secrets redacted)
+      responses:
+        "200":
+          description: Notification channels
+    post:
+      summary: Register a notification channel (webhook, slack, email, pagerduty)
+      responses:
+        "201":
+          description: Created channel
+        "400":
+          description: Invalid channel payload
+  /api/v1/channels/{id}:
+    delete:
+      summary: Delete a notification channel
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          description: Channel not found
+  /api/v1/channels/{id}/test:
+    post:
+      summary: Enqueue and dispatch a synthetic test alert for a channel
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Dispatch summary
+        "404":
+          description: Channel not found
+  /api/v1/alerts/dlq:
+    get:
+      summary: List dead-lettered alerts
+      responses:
+        "200":
+          description: Dead-letter queue entries
+  /api/v1/alerts/dlq/{id}/retry:
+    post:
+      summary: Reset a dead-lettered alert back to pending for retry
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Alert requeued
+        "404":
+          description: Alert not found
   /api/v1/policies:
     get:
       summary: List TTL policies

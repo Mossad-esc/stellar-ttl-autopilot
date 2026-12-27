@@ -15,6 +15,7 @@ import {
 } from "../rpc/keyResolver";
 import type { RpcPool } from "../rpc/pool";
 import { buildExtendFootprintTx, buildRestoreFootprintTx } from "../tx/builder";
+import { AlertDispatcher } from "../notifications/dispatcher";
 import { logger } from "../utils/logger";
 import { TtlPoller } from "../worker/poller";
 
@@ -128,11 +129,31 @@ const buildRestoreSchema = z
   })
   .strict();
 
+const createChannelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    type: z.enum(["webhook", "slack", "email", "pagerduty"]),
+    config: z.record(z.string(), z.unknown()),
+    enabled: z.boolean().optional(),
+  })
+  .strict();
+
+function redactChannelConfig(config: Record<string, unknown>): Record<string, unknown> {
+  const redacted: Record<string, unknown> = { ...config };
+  for (const sensitive of ["secret", "routingKey", "password"]) {
+    if (sensitive in redacted && redacted[sensitive]) {
+      redacted[sensitive] = "[REDACTED]";
+    }
+  }
+  return redacted;
+}
+
 export interface AppDependencies {
   config: EnvConfig;
   repo: AutopilotRepository;
   rpcPool: RpcPool;
   poller?: TtlPoller;
+  dispatcher?: AlertDispatcher;
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -142,9 +163,16 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function createApp({ config, repo, rpcPool, poller }: AppDependencies): express.Express {
+export function createApp({
+  config,
+  repo,
+  rpcPool,
+  poller,
+  dispatcher,
+}: AppDependencies): express.Express {
   const activePoller =
     poller ?? new TtlPoller(repo, rpcPool, { intervalMs: config.POLL_INTERVAL_MS });
+  const activeDispatcher = dispatcher ?? new AlertDispatcher(repo);
   const app = express();
   const registry = new client.Registry();
   client.collectDefaultMetrics({ register: registry });
@@ -475,6 +503,90 @@ export function createApp({ config, repo, rpcPool, poller }: AppDependencies): e
         networks: byNetwork,
       },
     });
+  });
+
+  // Notification channels & alert DLQ
+  app.get("/api/v1/channels", (_req, res) => {
+    const channels = repo.listChannels().map((ch) => ({
+      ...ch,
+      config: redactChannelConfig(ch.config),
+    }));
+    res.json({ success: true, data: channels });
+  });
+
+  app.post("/api/v1/channels", requireApiKey, (req, res, next) => {
+    const parsed = createChannelSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Invalid channel payload",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+    try {
+      const channel = repo.createChannel(parsed.data);
+      res.status(201).json({
+        success: true,
+        data: { ...channel, config: redactChannelConfig(channel.config) },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete("/api/v1/channels/:id", requireApiKey, (req, res) => {
+    const deleted = repo.deleteChannel(String(req.params.id));
+    if (!deleted) {
+      res.status(404).json({ success: false, error: "Channel not found" });
+      return;
+    }
+    res.status(204).send();
+  });
+
+  app.post("/api/v1/channels/:id/test", requireApiKey, async (req, res, next) => {
+    const channel = repo.getChannel(String(req.params.id));
+    if (!channel) {
+      res.status(404).json({ success: false, error: "Channel not found" });
+      return;
+    }
+    try {
+      repo.enqueueAlert({
+        channelId: channel.id,
+        dedupKey: `test:${channel.id}:${Date.now()}`,
+        maxRetries: 1,
+        cooldownSeconds: 0,
+        payload: {
+          id: crypto.randomUUID(),
+          severity: "info",
+          network: "testnet",
+          targetId: "synthetic-test",
+          contractId: null,
+          status: "ok",
+          ledgersRemaining: 1000,
+          estimatedExpiresAt: new Date(Date.now() + 5_500_000).toISOString(),
+          message: `Test alert from stellar-ttl-autopilot for channel "${channel.name}"`,
+          occurredAt: new Date().toISOString(),
+        },
+      });
+      const summary = await activeDispatcher.flushDue(10);
+      res.json({ success: true, data: summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get("/api/v1/alerts/dlq", (_req, res) => {
+    res.json({ success: true, data: repo.listDeadLetterAlerts(50) });
+  });
+
+  app.post("/api/v1/alerts/dlq/:id/retry", requireApiKey, (req, res) => {
+    const entry = repo.retryDeadLetterAlert(String(req.params.id));
+    if (!entry) {
+      res.status(404).json({ success: false, error: "Dead-letter alert not found" });
+      return;
+    }
+    res.json({ success: true, data: entry });
   });
 
   // Error handler

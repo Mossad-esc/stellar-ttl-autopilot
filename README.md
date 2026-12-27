@@ -6,7 +6,7 @@ Soroban TTL & State Archival Autopilot — monitor contract and ledger entry exp
 
 ## Status
 
-Core monitoring, polling, transaction building, guardrails, and optional `stellar-footprint-engine` integration are implemented.
+Core monitoring, polling, transaction building, guardrails, alert outbox/DLQ, and optional `stellar-footprint-engine` integration are implemented.
 
 - Zod-validated environment configuration (`.env.example`)
 - Repository abstraction (`src/db/types.ts`) with zero-config SQLite backend (`src/db/sqlite.ts`)
@@ -17,7 +17,8 @@ Core monitoring, polling, transaction building, guardrails, and optional `stella
 - Smart footprint batcher (`src/policy/batcher.ts`) & unsigned `ExtendFootprintTTL` / `RestoreFootprint` XDR builder (`src/tx/builder.ts`)
 - Pluggable `Signer` interface with `EnvSecretKeySigner` (`src/tx/signer.ts`), spend guardrails (`src/tx/guardrails.ts`), and `spend_ledger` / `actions` audit tables
 - Optional `FootprintEngineAdapter` (`src/integrations/footprintEngine.ts`) for importing footprints from `stellar-footprint-engine`
-- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/tx/build-extend`, `/api/v1/tx/build-restore`, `/api/v1/actions`, `/api/v1/spend`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
+- DB-backed alert outbox with cooldown/dedup, exponential backoff, DLQ (`src/notifications/dispatcher.ts`), and 4 channel adapters (`webhook`, `slack`, `email`, `pagerduty`)
+- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/tx/build-extend`, `/api/v1/tx/build-restore`, `/api/v1/actions`, `/api/v1/spend`, `/api/v1/channels`, `/api/v1/alerts/dlq`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
 - OpenAPI 3.1 spec (`openapi.yaml`) and GitHub Actions CI
 
 ## Quickstart
