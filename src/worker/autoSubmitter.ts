@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { TransactionBuilder } from "@stellar/stellar-sdk";
+import { rpc, TransactionBuilder } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASES, type StellarNetwork } from "../config/networks";
 import type { ActionKind, AutopilotRepository, Policy, WatchTarget } from "../db/types";
 import type { AlertDispatcher } from "../notifications/dispatcher";
@@ -159,15 +159,47 @@ export class AutoSubmitter {
                   feeStroops: this.options.feeStroops,
                 });
 
-          if (decision.mode === "dry_run") {
+          const unsignedTx = TransactionBuilder.fromXDR(built.txXdr, NETWORK_PASSPHRASES[network]);
+
+          // Simulate to populate accurate Soroban resource footprint & fees before submission.
+          const simResult = await this.rpcPool.execute(network, (server) =>
+            server.simulateTransaction(unsignedTx),
+          );
+          if (rpc.Api.isSimulationError(simResult)) {
+            throw new Error(`Simulation failed: ${simResult.error}`);
+          }
+          const assembledTx = rpc.assembleTransaction(unsignedTx, simResult).build();
+          const simulatedFeeStroops = Number(assembledTx.fee);
+
+          const postSimDecision = evaluateGuardrails(this.options.guardrails, {
+            estimatedFeeStroops: simulatedFeeStroops,
+            spentTodayStroops,
+            allTargetsAllowlisted: allAllowlisted,
+          });
+          if (!postSimDecision.allowed) {
+            this.repo.recordAction({
+              network,
+              kind,
+              status: "guardrail_blocked",
+              keyCount: built.keyCount,
+              targetIds: batchTargetIds,
+              feeStroops: simulatedFeeStroops,
+              reason: postSimDecision.reason,
+            });
+            summary.blocked += 1;
+            this.notifyBlocked(network, kind, batchTargetIds, postSimDecision.reason ?? "Blocked");
+            continue;
+          }
+
+          if (postSimDecision.mode === "dry_run") {
             this.repo.recordAction({
               network,
               kind,
               status: "dry_run",
               keyCount: built.keyCount,
               targetIds: batchTargetIds,
-              feeStroops: built.estimatedFeeStroops,
-              reason: decision.reason,
+              feeStroops: simulatedFeeStroops,
+              reason: postSimDecision.reason,
             });
             summary.dryRun += 1;
             continue;
@@ -175,8 +207,8 @@ export class AutoSubmitter {
 
           const signed = await this.options.signer.sign({
             network,
-            txXdr: built.txXdr,
-            estimatedFeeStroops: built.estimatedFeeStroops,
+            txXdr: assembledTx.toXDR(),
+            estimatedFeeStroops: simulatedFeeStroops,
             targetIds: batchTargetIds,
           });
           const tx = TransactionBuilder.fromXDR(signed.signedTxXdr, NETWORK_PASSPHRASES[network]);
@@ -191,12 +223,12 @@ export class AutoSubmitter {
             keyCount: built.keyCount,
             targetIds: batchTargetIds,
             txHash: sendRes.hash,
-            feeStroops: built.estimatedFeeStroops,
+            feeStroops: simulatedFeeStroops,
             reason: sendRes.status,
           });
           this.repo.recordSpend({
             network,
-            feeStroops: built.estimatedFeeStroops,
+            feeStroops: simulatedFeeStroops,
             txHash: sendRes.hash,
           });
           summary.submitted += 1;

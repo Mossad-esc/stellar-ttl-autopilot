@@ -1,4 +1,4 @@
-import { Account, Keypair } from "@stellar/stellar-sdk";
+import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
 import { SqliteRepository } from "../db/sqlite";
 import { AlertDispatcher } from "../notifications/dispatcher";
 import { buildContractInstanceKeyXdr } from "../rpc/keyResolver";
@@ -44,9 +44,23 @@ describe("AutoSubmitter", () => {
         futurenet: [],
       });
 
+      jest.spyOn(rpc, "assembleTransaction").mockImplementation(
+        (tx) =>
+          ({
+            build: () => tx,
+          }) as never,
+      );
+
       jest.spyOn(rpcPool, "execute").mockImplementation(async (_net, fn) => {
         const fakeServer = {
           getAccount: async (pub: string) => new Account(pub, "42"),
+          simulateTransaction: async () => ({
+            id: "sim-1",
+            latestLedger: 1000,
+            minResourceFee: "0",
+            transactionData: "",
+            events: [],
+          }),
           sendTransaction: async () => ({ hash: "tx-hash-123", status: "PENDING" }),
         };
         return fn(fakeServer as never);
