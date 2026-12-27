@@ -29,6 +29,7 @@ const envSchema = z.object({
   API_KEY: z.string().optional().default(""),
   DB_DRIVER: z.enum(["sqlite", "postgres"]).default("sqlite"),
   SQLITE_PATH: z.string().default("./data/ttl-autopilot.db"),
+  DATABASE_URL: z.string().optional().default(""),
   RPC_TESTNET_URLS: csvUrls,
   RPC_MAINNET_URLS: csvUrls,
   RPC_FUTURENET_URLS: csvUrls,
@@ -40,6 +41,12 @@ const envSchema = z.object({
   SIGNER_SECRET_KEY: z.string().optional().default(""),
   MAX_FEE_STROOPS_PER_TX: z.coerce.number().int().positive().default(1_000_000),
   DAILY_XLM_SPEND_CAP: z.coerce.number().positive().default(10),
+  SMTP_HOST: z.string().optional().default(""),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+  SMTP_SECURE: booleanString(false),
+  SMTP_USER: z.string().optional().default(""),
+  SMTP_PASS: z.string().optional().default(""),
+  SMTP_FROM: z.string().optional().default("alerts@stellar-ttl-autopilot.local"),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
