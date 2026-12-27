@@ -11,6 +11,13 @@ import { AutoSubmitter } from "./worker/autoSubmitter";
 import { OutboxWorker } from "./worker/outbox";
 import { TtlPoller } from "./worker/poller";
 
+if (env.DB_DRIVER === "postgres") {
+  logger.error(
+    "DB_DRIVER=postgres is not yet wired into the default synchronous server bootstrap. Use DB_DRIVER=sqlite, or integrate the async PostgresRepository from src/db/postgres.ts directly.",
+  );
+  process.exit(1);
+}
+
 const repo = new SqliteRepository(env.SQLITE_PATH);
 const rpcPool = new RpcPool({
   testnet: getRpcUrlsForNetwork("testnet", env),
