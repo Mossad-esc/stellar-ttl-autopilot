@@ -2,9 +2,12 @@ import { createApp } from "./api/app";
 import { env } from "./config/env";
 import { getRpcUrlsForNetwork } from "./config/networks";
 import { SqliteRepository } from "./db/sqlite";
+import { SmtpEmailTransport } from "./notifications/channels/smtpTransport";
 import { AlertDispatcher } from "./notifications/dispatcher";
 import { RpcPool } from "./rpc/pool";
+import { EnvSecretKeySigner } from "./tx/signer";
 import { logger } from "./utils/logger";
+import { AutoSubmitter } from "./worker/autoSubmitter";
 import { OutboxWorker } from "./worker/outbox";
 import { TtlPoller } from "./worker/poller";
 
@@ -14,8 +17,40 @@ const rpcPool = new RpcPool({
   mainnet: getRpcUrlsForNetwork("mainnet", env),
   futurenet: getRpcUrlsForNetwork("futurenet", env),
 });
-const dispatcher = new AlertDispatcher(repo);
-const poller = new TtlPoller(repo, rpcPool, { intervalMs: env.POLL_INTERVAL_MS }, dispatcher);
+const emailTransport = env.SMTP_HOST
+  ? new SmtpEmailTransport({
+      host: env.SMTP_HOST,
+      port: env.SMTP_PORT,
+      secure: env.SMTP_SECURE,
+      user: env.SMTP_USER || undefined,
+      pass: env.SMTP_PASS || undefined,
+    })
+  : undefined;
+const dispatcher = new AlertDispatcher(repo, {
+  emailTransport,
+  defaultEmailFrom: env.SMTP_FROM,
+});
+const signer =
+  env.AUTO_SIGN_ENABLED && env.SIGNER_SECRET_KEY
+    ? new EnvSecretKeySigner(env.SIGNER_SECRET_KEY)
+    : undefined;
+const autoSubmitter = new AutoSubmitter(repo, rpcPool, {
+  guardrails: {
+    autoSignEnabled: env.AUTO_SIGN_ENABLED,
+    dryRun: env.DRY_RUN,
+    maxFeeStroopsPerTx: env.MAX_FEE_STROOPS_PER_TX,
+    dailyXlmSpendCap: env.DAILY_XLM_SPEND_CAP,
+  },
+  signer,
+  dispatcher,
+});
+const poller = new TtlPoller(
+  repo,
+  rpcPool,
+  { intervalMs: env.POLL_INTERVAL_MS },
+  dispatcher,
+  autoSubmitter,
+);
 const outboxWorker = new OutboxWorker(dispatcher);
 
 const app = createApp({ config: env, repo, rpcPool, poller, dispatcher });

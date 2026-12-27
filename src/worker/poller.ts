@@ -12,6 +12,7 @@ import { evaluateTtl } from "../policy/evaluator";
 import { readLedgerTtls } from "../rpc/ledgerReader";
 import type { RpcPool } from "../rpc/pool";
 import { logger } from "../utils/logger";
+import type { AutoSubmitter } from "./autoSubmitter";
 
 export interface PollRunSummary {
   checked: number;
@@ -36,6 +37,7 @@ export class TtlPoller {
     private readonly rpcPool: RpcPool,
     private readonly options: TtlPollerOptions,
     private readonly dispatcher?: AlertDispatcher,
+    private readonly autoSubmitter?: AutoSubmitter,
   ) {}
 
   start(): void {
@@ -162,6 +164,16 @@ export class TtlPoller {
           summary.errors.push({ network, message });
           logger.error({ err, network }, "Failed to poll TTL entries for network");
         }
+      }
+
+      if (
+        this.autoSubmitter &&
+        (summary.autoExtendCandidates.length > 0 || summary.autoRestoreCandidates.length > 0)
+      ) {
+        await this.autoSubmitter.processCandidates(
+          summary.autoExtendCandidates,
+          summary.autoRestoreCandidates,
+        );
       }
 
       return summary;
