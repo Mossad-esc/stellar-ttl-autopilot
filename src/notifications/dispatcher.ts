@@ -1,5 +1,6 @@
 import type { AlertOutboxEntry, AutopilotRepository, NotificationChannel } from "../db/types";
 import { logger } from "../utils/logger";
+import { EmailNotifier, type EmailTransport } from "./channels/email";
 import { PagerDutyNotifier } from "./channels/pagerduty";
 import { SlackNotifier } from "./channels/slack";
 import { WebhookNotifier } from "./channels/webhook";
@@ -16,9 +17,15 @@ export interface AlertDispatcherOptions {
   maxRetries?: number;
   baseBackoffMs?: number;
   customNotifiers?: Map<string, Notifier>;
+  emailTransport?: EmailTransport;
+  defaultEmailFrom?: string;
 }
 
-function buildNotifier(channel: NotificationChannel): Notifier {
+function buildNotifier(
+  channel: NotificationChannel,
+  emailTransport?: EmailTransport,
+  defaultEmailFrom?: string,
+): Notifier {
   switch (channel.type) {
     case "webhook":
       return new WebhookNotifier({
@@ -35,10 +42,30 @@ function buildNotifier(channel: NotificationChannel): Notifier {
         eventsUrl:
           typeof channel.config.eventsUrl === "string" ? channel.config.eventsUrl : undefined,
       });
-    case "email":
-      throw new Error(
-        "Email channel requires a configured EmailTransport registered via customNotifiers",
-      );
+    case "email": {
+      if (!emailTransport) {
+        throw new Error(
+          "Email channel requires SMTP_HOST or a configured EmailTransport registered via customNotifiers",
+        );
+      }
+      const toRaw = channel.config.to;
+      const to = Array.isArray(toRaw)
+        ? toRaw.map(String)
+        : typeof toRaw === "string"
+          ? toRaw
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      return new EmailNotifier({
+        from:
+          typeof channel.config.from === "string"
+            ? channel.config.from
+            : (defaultEmailFrom ?? "alerts@stellar-ttl-autopilot.local"),
+        to,
+        transport: emailTransport,
+      });
+    }
   }
 }
 
@@ -46,6 +73,8 @@ export class AlertDispatcher {
   private readonly maxRetries: number;
   private readonly baseBackoffMs: number;
   private readonly customNotifiers: Map<string, Notifier>;
+  private readonly emailTransport?: EmailTransport;
+  private readonly defaultEmailFrom?: string;
 
   constructor(
     private readonly repo: AutopilotRepository,
@@ -54,6 +83,8 @@ export class AlertDispatcher {
     this.maxRetries = options.maxRetries ?? 3;
     this.baseBackoffMs = options.baseBackoffMs ?? 5_000;
     this.customNotifiers = options.customNotifiers ?? new Map();
+    this.emailTransport = options.emailTransport;
+    this.defaultEmailFrom = options.defaultEmailFrom;
   }
 
   enqueueForAllChannels(event: AlertEvent, cooldownSeconds = 3600): AlertOutboxEntry[] {
@@ -87,7 +118,9 @@ export class AlertDispatcher {
       }
 
       try {
-        const notifier = this.customNotifiers.get(channel.id) ?? buildNotifier(channel);
+        const notifier =
+          this.customNotifiers.get(channel.id) ??
+          buildNotifier(channel, this.emailTransport, this.defaultEmailFrom);
         await notifier.send(item.payload);
         this.repo.markAlertDelivered(item.id);
         summary.delivered += 1;
