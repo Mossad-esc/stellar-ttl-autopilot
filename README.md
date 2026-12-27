@@ -1,27 +1,65 @@
 # stellar-ttl-autopilot
 
-Soroban TTL & State Archival Autopilot — monitor contract and ledger entry expiration, alert before rent cliffs, build unsigned `ExtendFootprintTTL` / `RestoreFootprint` transactions, and optionally auto-extend/restore with strict spend guardrails.
+**Soroban TTL & State Archival Autopilot** — monitor contract instances, Wasm code, and ledger keys across Stellar networks, alert before rent cliffs, build unsigned `ExtendFootprintTTL` / `RestoreFootprint` transactions, and optionally auto-extend or restore with strict spend guardrails.
 
 > Companion project to [`stellar-footprint-engine`](https://github.com/Mossad-esc/stellar-footprint-engine).
 
-## Status
+---
 
-Core monitoring, polling, transaction building, guardrails, alert outbox/DLQ, and optional `stellar-footprint-engine` integration are implemented.
+## Why This Exists
 
-- Zod-validated environment configuration (`.env.example`)
-- Repository abstraction (`src/db/types.ts`) with zero-config SQLite backend (`src/db/sqlite.ts`)
-- Multi-network Soroban RPC failover pool with circuit breaking (`src/rpc/pool.ts`)
-- Batched `getLedgerEntries` TTL reader (`src/rpc/ledgerReader.ts`) & background poller (`src/worker/poller.ts`)
-- Soroban contract ID & `LedgerKey` XDR validation and instance key derivation (`src/rpc/keyResolver.ts`)
-- TTL policy evaluation engine (`src/policy/evaluator.ts`)
-- Smart footprint batcher (`src/policy/batcher.ts`) & unsigned `ExtendFootprintTTL` / `RestoreFootprint` XDR builder (`src/tx/builder.ts`)
-- Pluggable `Signer` interface with `EnvSecretKeySigner` (`src/tx/signer.ts`), spend guardrails (`src/tx/guardrails.ts`), and `spend_ledger` / `actions` audit tables
-- Optional `FootprintEngineAdapter` (`src/integrations/footprintEngine.ts`) for importing footprints from `stellar-footprint-engine`
-- DB-backed alert outbox with cooldown/dedup, exponential backoff, DLQ (`src/notifications/dispatcher.ts`), and 4 channel adapters (`webhook`, `slack`, `email`, `pagerduty`)
-- REST API (`/api/v1/policies`, `/api/v1/targets`, `/api/v1/checks/run`, `/api/v1/tx/build-extend`, `/api/v1/tx/build-restore`, `/api/v1/actions`, `/api/v1/spend`, `/api/v1/channels`, `/api/v1/alerts/dlq`, `/api/v1/rpc/status`, `/api/v1/health/*`) + Prometheus `/metrics` (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)
-- OpenAPI 3.1 spec (`openapi.yaml`) and GitHub Actions CI
+On Soroban, contract instances, Wasm code entries, and persistent data entries expire and are archived when their Time-To-Live (TTL) runs out. Left unmonitored, production dApps fail unexpectedly and users are forced to manually restore archived state.
+
+**`stellar-ttl-autopilot`** eliminates that operational risk with:
+
+- **Proactive monitoring** across `testnet`, `mainnet`, and `futurenet` with pooled RPC failover and circuit breaking.
+- **Policy-driven thresholds** for `warn`, `critical`, `archived`, `autoExtend`, and `autoRestore`.
+- **Reliable multi-channel alerting** backed by a persistent outbox with cooldown deduplication, exponential backoff retries, and a dead-letter queue (DLQ).
+- **Safe execution by default** — builds unsigned XDR transactions without holding keys, with opt-in auto-signing guarded by `DRY_RUN`, allowlists, per-transaction fee ceilings, and daily XLM spend caps.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  API["REST API + OpenAPI 3.1<br/>(/api/v1/*, /metrics)"] --> DB[(SQLite / PostgreSQL)]
+  CLI["CLI (ttl-autopilot)"] --> API
+  SDK["TS & Python SDKs"] --> API
+  POLL["TtlPoller"] --> RPC["RPC Pool Manager<br/>(failover + circuit breaker)"]
+  POLL --> SFE["Optional FootprintEngine<br/>Adapter"]
+  POLL --> DB
+  POLL --> AUTO["AutoSubmitter<br/>(builder + guardrails + signer)"]
+  AUTO --> RPC
+  POLL --> OUTBOX["OutboxWorker<br/>(retries + DLQ)"]
+  OUTBOX --> N1["HMAC Webhook"]
+  OUTBOX --> N2["Slack / Discord"]
+  OUTBOX --> N3["Email (SMTP)"]
+  OUTBOX --> N4["PagerDuty"]
+```
+
+---
+
+## Features
+
+- **Multi-network RPC failover** — configure comma-separated RPC URLs per network (`testnet`, `mainnet`, `futurenet`) with automatic failover and circuit breaking (`src/rpc/pool.ts`).
+- **Flexible target registration** — watch Soroban contract IDs (auto-deriving instance `LedgerKey` XDR), Wasm code keys, or arbitrary `LedgerKey` XDRs (`src/rpc/keyResolver.ts`).
+- **Batched ledger polling** — fetches TTLs in 200-key chunks via `getLedgerEntries`, persists historical snapshots, and estimates expiry timestamps (`src/rpc/ledgerReader.ts`, `src/worker/poller.ts`).
+- **Unsigned XDR builder & footprint batcher** — deduplicates and splits keys into bounded batches and generates unsigned `ExtendFootprintTTL` and `RestoreFootprint` envelopes (`src/policy/batcher.ts`, `src/tx/builder.ts`).
+- **Opt-in auto-signing with guardrails** — pluggable `Signer` interface with `EnvSecretKeySigner`, `AUTO_SIGN_ENABLED=false` default, `DRY_RUN=true` default, policy allowlisting, `MAX_FEE_STROOPS_PER_TX`, and atomic `DAILY_XLM_SPEND_CAP` enforcement (`src/tx/guardrails.ts`, `src/worker/autoSubmitter.ts`).
+- **Reliable alert outbox & DLQ** — cooldown deduplication, exponential backoff retries, dead-letter inspection/retry API, and 4 built-in channels:
+  - Generic HMAC-SHA256 signed webhooks (`X-TTL-Signature`, `X-TTL-Timestamp`, `X-TTL-Event-Id`)
+  - Slack / Discord incoming webhooks
+  - Email via built-in zero-dependency SMTP transport (`src/notifications/channels/smtpTransport.ts`)
+  - PagerDuty Events API v2 (`trigger` with dedup key)
+- **Persistence** — zero-config SQLite backend (WAL mode) by default (`src/db/sqlite.ts`), plus an async PostgreSQL adapter (`src/db/postgres.ts`) with full DDL migrations for multi-replica production deployments.
+- **Ecosystem tooling** — `ttl-autopilot` CLI binary (`src/cli/index.ts`), TypeScript SDK (`packages/sdk`), Python SDK (`packages/python-sdk`), optional `stellar-footprint-engine` adapter (`src/integrations/footprintEngine.ts`), OpenAPI 3.1 spec (`openapi.yaml`), Dockerfile, Docker Compose, and Helm chart (`charts/stellar-ttl-autopilot`).
+
+---
 
 ## Quickstart
+
+### 1. Local (Node.js 22+)
 
 ```bash
 cp .env.example .env
@@ -29,39 +67,219 @@ pnpm install
 pnpm run dev
 ```
 
-Or with Docker Compose:
-
-```bash
-cp .env.example .env
-docker compose up -d --build
-```
-
-Verify:
+Verify the service is ready:
 
 ```bash
 curl http://localhost:3010/api/v1/health/ready
 curl http://localhost:3010/metrics
 ```
 
-## Scripts
+### 2. Docker Compose
 
-| Command                 | Description                                            |
-| ----------------------- | ------------------------------------------------------ |
-| `pnpm run dev`          | Start dev server with `ts-node`                        |
-| `pnpm run build`        | Compile TypeScript to `dist/`                          |
-| `pnpm run typecheck`    | Strict typecheck (source + tests via `typecheck:test`) |
-| `pnpm run lint`         | Run ESLint                                             |
-| `pnpm run format:check` | Check Prettier formatting                              |
-| `pnpm test`             | Run Jest unit & API tests                              |
-| `pnpm run lint:openapi` | Validate `openapi.yaml` with Redocly                   |
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
 
-## Roadmap
+SQLite data persists in the `ttl-autopilot-data` volume mounted at `/app/data`.
 
-- **Milestone 2:** Background TTL poller, batched `getLedgerEntries`, snapshot persistence, `POST /api/v1/checks/run`
-- **Milestone 3:** Smart footprint batcher, unsigned `ExtendFootprintTTL` / `RestoreFootprint` XDR builder, opt-in `EnvSecretKeySigner` with daily XLM spend cap, optional `stellar-footprint-engine` adapter
-- **Milestone 4:** DB-backed alert outbox & DLQ with HMAC webhooks, Slack/Discord, Email (SMTP), and PagerDuty/Opsgenie
-- **Milestone 5:** PostgreSQL repository adapter, Docker/Compose, Helm chart, CLI
+### 3. Kubernetes (Helm)
+
+```bash
+helm upgrade --install ttl-autopilot ./charts/stellar-ttl-autopilot \
+  --namespace soroban-ops --create-namespace
+```
+
+To supply secrets (such as `API_KEY`, `SIGNER_SECRET_KEY`, or `SMTP_PASS`), create a Kubernetes Secret and set `existingSecret` in `values.yaml`.
+
+---
+
+## Configuration
+
+Copy `.env.example` to `.env` and customize as needed:
+
+| Variable                   | Default                               | Description                                                    |
+| -------------------------- | ------------------------------------- | -------------------------------------------------------------- |
+| `PORT`                     | `3010`                                | HTTP server port                                               |
+| `NODE_ENV`                 | `development`                         | `development`, `test`, or `production`                         |
+| `LOG_LEVEL`                | `info`                                | Pino log level                                                 |
+| `API_KEY`                  | _(empty)_                             | Optional `x-api-key` required on mutating endpoints            |
+| `DB_DRIVER`                | `sqlite`                              | `sqlite` or `postgres`                                         |
+| `SQLITE_PATH`              | `./data/ttl-autopilot.db`             | SQLite database file path                                      |
+| `DATABASE_URL`             | _(empty)_                             | PostgreSQL connection string (when using `PostgresRepository`) |
+| `RPC_TESTNET_URLS`         | `https://soroban-testnet.stellar.org` | Comma-separated testnet Soroban RPC URLs                       |
+| `RPC_MAINNET_URLS`         | `https://soroban.stellar.org`         | Comma-separated mainnet Soroban RPC URLs                       |
+| `RPC_FUTURENET_URLS`       | `https://rpc-futurenet.stellar.org`   | Comma-separated futurenet Soroban RPC URLs                     |
+| `POLL_INTERVAL_MS`         | `60000`                               | Background TTL poll interval in milliseconds                   |
+| `FOOTPRINT_ENGINE_URL`     | _(empty)_                             | Optional `stellar-footprint-engine` base URL                   |
+| `FOOTPRINT_ENGINE_API_KEY` | _(empty)_                             | Optional API key for `stellar-footprint-engine`                |
+| `AUTO_SIGN_ENABLED`        | `false`                               | Master switch for automatic transaction signing                |
+| `DRY_RUN`                  | `true`                                | Simulate and log auto-submit batches without submitting        |
+| `SIGNER_SECRET_KEY`        | _(empty)_                             | Ed25519 secret key for `EnvSecretKeySigner`                    |
+| `MAX_FEE_STROOPS_PER_TX`   | `1000000`                             | Per-transaction fee ceiling in stroops                         |
+| `DAILY_XLM_SPEND_CAP`      | `10`                                  | Daily XLM spend cap per network (enforced via `spend_ledger`)  |
+| `SMTP_HOST`                | _(empty)_                             | SMTP server host to enable email alert delivery                |
+| `SMTP_PORT`                | `587`                                 | SMTP server port                                               |
+| `SMTP_SECURE`              | `false`                               | Use implicit TLS socket for SMTP                               |
+| `SMTP_USER`                | _(empty)_                             | Optional SMTP AUTH PLAIN username                              |
+| `SMTP_PASS`                | _(empty)_                             | Optional SMTP AUTH PLAIN password                              |
+| `SMTP_FROM`                | `alerts@stellar-ttl-autopilot.local`  | Default email sender address                                   |
+
+---
+
+## REST API Reference
+
+Full schema: [`openapi.yaml`](openapi.yaml). When `API_KEY` is set, include `x-api-key: <your-key>` on mutating requests.
+
+| Method & Path                       | Description                                                                           |
+| ----------------------------------- | ------------------------------------------------------------------------------------- |
+| `GET /api/v1/health/live`           | Liveness probe                                                                        |
+| `GET /api/v1/health/ready`          | Readiness probe (verifies database connectivity)                                      |
+| `GET /metrics`                      | Prometheus metrics (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`) |
+| `GET /api/v1/rpc/status`            | Per-network RPC pool request, error, latency, and circuit-breaker status              |
+| `GET /api/v1/policies`              | List TTL policies                                                                     |
+| `POST /api/v1/policies`             | Create a TTL policy                                                                   |
+| `GET /api/v1/policies/:id`          | Fetch a policy                                                                        |
+| `PATCH /api/v1/policies/:id`        | Update a policy                                                                       |
+| `DELETE /api/v1/policies/:id`       | Delete a policy                                                                       |
+| `GET /api/v1/targets`               | List watched targets (filter by `network`, `status`, `policyId`)                      |
+| `POST /api/v1/targets`              | Register a contract instance, contract code, or raw ledger key                        |
+| `GET /api/v1/targets/:id`           | Fetch target details and recent TTL snapshots                                         |
+| `DELETE /api/v1/targets/:id`        | Delete a target                                                                       |
+| `POST /api/v1/checks/run`           | Trigger an immediate TTL check across all or filtered targets                         |
+| `POST /api/v1/tx/build-extend`      | Build an unsigned `ExtendFootprintTTL` transaction XDR                                |
+| `POST /api/v1/tx/build-restore`     | Build an unsigned `RestoreFootprint` transaction XDR                                  |
+| `GET /api/v1/actions`               | List recent extend/restore actions and audit entries                                  |
+| `GET /api/v1/spend`                 | Show daily XLM spend vs configured caps per network                                   |
+| `GET /api/v1/channels`              | List notification channels (sensitive fields redacted)                                |
+| `POST /api/v1/channels`             | Register a `webhook`, `slack`, `email`, or `pagerduty` channel                        |
+| `DELETE /api/v1/channels/:id`       | Delete a notification channel                                                         |
+| `POST /api/v1/channels/:id/test`    | Enqueue and dispatch a synthetic test alert                                           |
+| `GET /api/v1/alerts/dlq`            | Inspect dead-lettered alerts                                                          |
+| `POST /api/v1/alerts/dlq/:id/retry` | Reset a dead-lettered alert to `pending` for retry                                    |
+
+### Example: Create a Policy, Watch a Contract & Run a Check
+
+```bash
+# 1. Create a policy
+curl -s -X POST http://localhost:3010/api/v1/policies \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "prod-critical",
+    "warnLedgers": 17280,
+    "criticalLedgers": 3456,
+    "autoExtendLedgers": 8640,
+    "targetTtlLedgers": 518400,
+    "autoExtendEnabled": true
+  }'
+
+# 2. Watch a Soroban contract instance
+curl -s -X POST http://localhost:3010/api/v1/targets \
+  -H "Content-Type: application/json" \
+  -d '{
+    "network": "testnet",
+    "kind": "contract_instance",
+    "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+    "label": "treasury",
+    "policyId": "<POLICY_ID>"
+  }'
+
+# 3. Trigger a check immediately
+curl -s -X POST http://localhost:3010/api/v1/checks/run \
+  -H "Content-Type: application/json" \
+  -d '{"network": "testnet"}'
+```
+
+---
+
+## CLI Usage
+
+Build first (`pnpm run build`), then run `ttl-autopilot`:
+
+```bash
+ttl-autopilot health --url http://localhost:3010
+ttl-autopilot watch --network testnet --contract CAAA... --label treasury
+ttl-autopilot targets --network testnet
+ttl-autopilot check --network testnet
+ttl-autopilot actions
+ttl-autopilot spend
+```
+
+---
+
+## SDKs
+
+### TypeScript (`packages/sdk`)
+
+```ts
+import { StellarTtlAutopilotClient } from "@stellar-ttl-autopilot/sdk";
+
+const client = new StellarTtlAutopilotClient({
+  baseUrl: "http://localhost:3010",
+  apiKey: process.env.TTL_AUTOPILOT_API_KEY,
+});
+
+await client.watchContract({
+  network: "testnet",
+  contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+  label: "treasury",
+});
+
+const summary = await client.runChecks("testnet");
+console.log(summary.byStatus);
+```
+
+### Python (`packages/python-sdk`)
+
+```python
+from stellar_ttl_autopilot import StellarTtlAutopilotClient
+
+with StellarTtlAutopilotClient(base_url="http://localhost:3010") as client:
+    client.watch_contract(
+        network="testnet",
+        contract_id="CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        label="treasury",
+    )
+    summary = client.run_checks(network="testnet")
+    print(summary["byStatus"])
+```
+
+---
+
+## Safety Guardrails for Auto-Signing
+
+Auto-signing is **disabled by default** (`AUTO_SIGN_ENABLED=false`). When enabled, every batch passes through `evaluateGuardrails` (`src/tx/guardrails.ts`) before signing:
+
+1. **Master switch** — blocks if `AUTO_SIGN_ENABLED=false`.
+2. **Policy allowlist** — only targets linked to a policy with `autoExtendEnabled` / `autoRestoreEnabled` are signed.
+3. **Per-transaction fee ceiling** — blocks if estimated fee exceeds `MAX_FEE_STROOPS_PER_TX`.
+4. **Daily spend cap** — blocks if `spentTodayStroops + estimatedFeeStroops` exceeds `DAILY_XLM_SPEND_CAP`.
+5. **Dry-run mode** — when `DRY_RUN=true`, builds and audits actions without submitting to RPC.
+
+Whenever a guardrail blocks a batch, an audit record with `status: "guardrail_blocked"` is persisted in `actions` and an alert is enqueued.
+
+---
+
+## Development & Scripts
+
+| Command                   | Description                      |
+| ------------------------- | -------------------------------- |
+| `pnpm run dev`            | Start dev server with `ts-node`  |
+| `pnpm run build`          | Compile TypeScript to `dist/`    |
+| `pnpm run typecheck`      | Strict typecheck for `src/`      |
+| `pnpm run typecheck:test` | Strict typecheck including tests |
+| `pnpm run lint`           | Run ESLint                       |
+| `pnpm run format:check`   | Verify Prettier formatting       |
+| `pnpm test`               | Run Jest test suite              |
+| `pnpm run test:coverage`  | Run tests with coverage report   |
+| `pnpm run lint:openapi`   | Lint `openapi.yaml` with Redocly |
+
+---
+
+## Contributing
+
+Contributions are welcome! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup and good first issues.
 
 ## License
 
-MIT
+Licensed under the [MIT License](LICENSE).
