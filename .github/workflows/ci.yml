@@ -33,6 +33,9 @@ jobs:
       - name: Format check
         run: pnpm run format:check
 
+      - name: Lint OpenAPI
+        run: pnpm run lint:openapi
+
       - name: Type-check
         run: pnpm run typecheck && pnpm run typecheck:test
 
@@ -41,3 +44,30 @@ jobs:
 
       - name: Build
         run: pnpm run build
+
+      - name: Build & typecheck TypeScript SDK
+        run: pnpm exec tsc -p packages/sdk/tsconfig.json --noEmit && pnpm exec tsc -p packages/sdk/tsconfig.json
+
+  python-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python SDK
+        run: python -m compileall -q packages/python-sdk/stellar_ttl_autopilot
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.14.0
+
+      - name: Helm lint
+        run: helm lint charts/stellar-ttl-autopilot
