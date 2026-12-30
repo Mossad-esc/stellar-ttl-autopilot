@@ -24,8 +24,14 @@ export interface PgQueryResult<R = Record<string, unknown>> {
   rowCount: number | null;
 }
 
+export interface PgClientLike {
+  query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<PgQueryResult<R>>;
+  release(): void;
+}
+
 export interface PgPoolLike {
   query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<PgQueryResult<R>>;
+  connect?(): Promise<PgClientLike>;
   end(): Promise<void>;
 }
 
@@ -575,6 +581,36 @@ export class PostgresRepository implements AutopilotRepository {
     return row ? mapOutbox(row) : null;
   }
 
+  async withAdvisoryLock<T>(
+    lockName: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; result?: T }> {
+    const client = this.pool.connect ? await this.pool.connect() : null;
+    const runner = client ?? this.pool;
+    let locked = false;
+    try {
+      const res = await runner.query<{ locked: boolean }>(
+        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
+        [lockName],
+      );
+      locked = Boolean(res.rows[0]?.locked);
+      if (!locked) {
+        return { acquired: false };
+      }
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      if (locked) {
+        try {
+          await runner.query("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);
+        } catch {
+          // Connection may have dropped; advisory lock is session-scoped and releases on disconnect
+        }
+      }
+      client?.release();
+    }
+  }
+
   async ping(): Promise<boolean> {
     const res = await this.pool.query<{ ok: number }>("SELECT 1 AS ok");
     return Number(res.rows[0]?.ok) === 1;
@@ -693,16 +729,7 @@ export async function createPostgresRepository(
   if (poolFactory) {
     pool = await poolFactory(databaseUrl);
   } else {
-    let pgMod: { Pool: new (opts: { connectionString: string }) => PgPoolLike };
-    try {
-      pgMod = await (Function('return import("pg")')() as Promise<{
-        Pool: new (opts: { connectionString: string }) => PgPoolLike;
-      }>);
-    } catch {
-      throw new Error(
-        'PostgreSQL driver "pg" is not installed. Install it with `pnpm add pg` to use DB_DRIVER=postgres.',
-      );
-    }
+    const pgMod = await import("pg");
     pool = new pgMod.Pool({ connectionString: databaseUrl });
   }
 

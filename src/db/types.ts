@@ -213,7 +213,11 @@ export interface AutopilotRepository {
   listDeadLetterAlerts(limit?: number): MaybePromise<AlertOutboxEntry[]>;
   retryDeadLetterAlert(id: string): MaybePromise<AlertOutboxEntry | null>;
 
-  // Lifecycle
+  // Coordination & Lifecycle
+  withAdvisoryLock<T>(
+    lockName: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; result?: T }>;
   ping(): MaybePromise<boolean>;
   close(): MaybePromise<void>;
 }

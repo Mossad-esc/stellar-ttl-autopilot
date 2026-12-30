@@ -194,6 +194,7 @@ function mapSnapshot(row: SnapshotRow): TtlSnapshot {
 
 export class SqliteRepository implements AutopilotRepository {
   private readonly db: Database.Database;
+  private readonly activeLocks = new Set<string>();
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -728,6 +729,22 @@ export class SqliteRepository implements AutopilotRepository {
     if (res.changes === 0) return null;
     const row = this.db.prepare("SELECT * FROM alert_outbox WHERE id = ?").get(id) as OutboxRow;
     return mapOutbox(row);
+  }
+
+  async withAdvisoryLock<T>(
+    lockName: string,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; result?: T }> {
+    if (this.activeLocks.has(lockName)) {
+      return { acquired: false };
+    }
+    this.activeLocks.add(lockName);
+    try {
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      this.activeLocks.delete(lockName);
+    }
   }
 
   ping(): boolean {
