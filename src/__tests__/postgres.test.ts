@@ -1,4 +1,13 @@
-import { POSTGRES_MIGRATION_SQL, PostgresRepository, type PgPoolLike } from "../db/postgres";
+import request from "supertest";
+import { createApp } from "../api/app";
+import { loadEnv } from "../config/env";
+import {
+  createPostgresRepository,
+  POSTGRES_MIGRATION_SQL,
+  PostgresRepository,
+  type PgPoolLike,
+} from "../db/postgres";
+import { RpcPool } from "../rpc/pool";
 
 describe("PostgresRepository", () => {
   it("runs schema migrations and maps parameterized queries", async () => {
@@ -43,6 +52,18 @@ describe("PostgresRepository", () => {
     const policy = await repo.getPolicy("p-1");
     expect(policy?.name).toBe("prod");
     expect(policy?.autoExtendEnabled).toBe(true);
+
+    // Works as an AutopilotRepository inside createApp
+    const config = loadEnv({ NODE_ENV: "test", DB_DRIVER: "postgres" });
+    const rpcPool = new RpcPool({ testnet: [], mainnet: [], futurenet: [] });
+    const app = createApp({ config, repo, rpcPool });
+    const ready = await request(app).get("/api/v1/health/ready");
+    expect(ready.status).toBe(200);
+    expect(ready.body.checks.database).toBe("ok");
+
+    // createPostgresRepository runs migration via poolFactory
+    const pgRepo = await createPostgresRepository("postgres://localhost/test", async () => pool);
+    expect(pgRepo).toBeInstanceOf(PostgresRepository);
 
     await repo.close();
     expect(end).toHaveBeenCalledTimes(1);

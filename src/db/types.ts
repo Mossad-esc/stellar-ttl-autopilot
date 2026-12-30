@@ -1,9 +1,11 @@
 import type { StellarNetwork } from "../config/networks";
 import type { AlertEvent } from "../notifications/types";
 
+export type MaybePromise<T> = T | Promise<T>;
+
 export type TargetKind = "contract_instance" | "contract_code" | "ledger_key";
 export type TargetSource = "manual" | "auto_resolved" | "tx_import";
-export type TtlStatus = "unknown" | "ok" | "warn" | "critical" | "archived";
+export type TtlStatus = "unknown" | "ok" | "warn" | "critical" | "archived" | "expired_temporary";
 
 export interface Policy {
   id: string;
@@ -148,21 +150,21 @@ export interface AlertOutboxEntry {
 }
 
 /**
- * Storage abstraction implemented by SQLite (default) and planned PostgreSQL adapter.
+ * Storage abstraction implemented by SQLite (default) and PostgreSQL adapter.
  */
 export interface AutopilotRepository {
   // Policies
-  createPolicy(input: CreatePolicyInput): Policy;
-  getPolicy(id: string): Policy | null;
-  listPolicies(): Policy[];
-  updatePolicy(id: string, input: UpdatePolicyInput): Policy | null;
-  deletePolicy(id: string): boolean;
+  createPolicy(input: CreatePolicyInput): MaybePromise<Policy>;
+  getPolicy(id: string): MaybePromise<Policy | null>;
+  listPolicies(): MaybePromise<Policy[]>;
+  updatePolicy(id: string, input: UpdatePolicyInput): MaybePromise<Policy | null>;
+  deletePolicy(id: string): MaybePromise<boolean>;
 
   // Targets
-  createTarget(input: CreateTargetInput): WatchTarget;
-  getTarget(id: string): WatchTarget | null;
-  listTargets(filter?: ListTargetsFilter): WatchTarget[];
-  deleteTarget(id: string): boolean;
+  createTarget(input: CreateTargetInput): MaybePromise<WatchTarget>;
+  getTarget(id: string): MaybePromise<WatchTarget | null>;
+  listTargets(filter?: ListTargetsFilter): MaybePromise<WatchTarget[]>;
+  deleteTarget(id: string): MaybePromise<boolean>;
   updateTargetTtl(
     id: string,
     update: {
@@ -171,42 +173,47 @@ export interface AutopilotRepository {
       estimatedExpiresAt: string | null;
       status: TtlStatus;
     },
-  ): WatchTarget | null;
+  ): MaybePromise<WatchTarget | null>;
 
   // Snapshots
-  recordSnapshot(input: Omit<TtlSnapshot, "id" | "checkedAt">): TtlSnapshot;
-  listSnapshots(targetId: string, limit?: number): TtlSnapshot[];
+  recordSnapshot(input: Omit<TtlSnapshot, "id" | "checkedAt">): MaybePromise<TtlSnapshot>;
+  listSnapshots(targetId: string, limit?: number): MaybePromise<TtlSnapshot[]>;
 
   // Actions & Spend Ledger
-  recordAction(input: CreateActionInput): AutopilotAction;
-  listActions(limit?: number): AutopilotAction[];
+  recordAction(input: CreateActionInput): MaybePromise<AutopilotAction>;
+  listActions(limit?: number): MaybePromise<AutopilotAction[]>;
   recordSpend(input: {
     network: StellarNetwork;
     feeStroops: number;
     txHash?: string | null;
     utcDate?: string;
-  }): SpendRecord;
-  getDailySpendStroops(network: StellarNetwork, utcDate?: string): number;
+  }): MaybePromise<SpendRecord>;
+  getDailySpendStroops(network: StellarNetwork, utcDate?: string): MaybePromise<number>;
 
   // Notification channels & alert outbox
-  createChannel(input: CreateChannelInput): NotificationChannel;
-  getChannel(id: string): NotificationChannel | null;
-  listChannels(): NotificationChannel[];
-  deleteChannel(id: string): boolean;
+  createChannel(input: CreateChannelInput): MaybePromise<NotificationChannel>;
+  getChannel(id: string): MaybePromise<NotificationChannel | null>;
+  listChannels(): MaybePromise<NotificationChannel[]>;
+  deleteChannel(id: string): MaybePromise<boolean>;
   enqueueAlert(input: {
     channelId: string;
     dedupKey: string;
     payload: AlertEvent;
     maxRetries: number;
     cooldownSeconds: number;
-  }): AlertOutboxEntry | null;
-  listDueAlerts(limit?: number): AlertOutboxEntry[];
-  markAlertDelivered(id: string): void;
-  markAlertFailure(id: string, errorMessage: string, backoffMs: number, deadLetter: boolean): void;
-  listDeadLetterAlerts(limit?: number): AlertOutboxEntry[];
-  retryDeadLetterAlert(id: string): AlertOutboxEntry | null;
+  }): MaybePromise<AlertOutboxEntry | null>;
+  listDueAlerts(limit?: number): MaybePromise<AlertOutboxEntry[]>;
+  markAlertDelivered(id: string): MaybePromise<void>;
+  markAlertFailure(
+    id: string,
+    errorMessage: string,
+    backoffMs: number,
+    deadLetter: boolean,
+  ): MaybePromise<void>;
+  listDeadLetterAlerts(limit?: number): MaybePromise<AlertOutboxEntry[]>;
+  retryDeadLetterAlert(id: string): MaybePromise<AlertOutboxEntry | null>;
 
   // Lifecycle
-  ping(): boolean;
-  close(): void;
+  ping(): MaybePromise<boolean>;
+  close(): MaybePromise<void>;
 }

@@ -4,6 +4,7 @@ import type { AlertEvent } from "../notifications/types";
 import type {
   AlertOutboxEntry,
   AutopilotAction,
+  AutopilotRepository,
   CreateActionInput,
   CreateChannelInput,
   CreatePolicyInput,
@@ -13,6 +14,7 @@ import type {
   Policy,
   SpendRecord,
   TtlSnapshot,
+  TtlStatus,
   UpdatePolicyInput,
   WatchTarget,
 } from "./types";
@@ -139,7 +141,7 @@ function currentUtcDate(): string {
  * Async PostgreSQL repository adapter for multi-replica production deployments.
  * Accepts any `pg.Pool`-compatible client (no hard dependency when running SQLite).
  */
-export class PostgresRepository {
+export class PostgresRepository implements AutopilotRepository {
   constructor(private readonly pool: PgPoolLike) {}
 
   async migrate(): Promise<void> {
@@ -286,6 +288,37 @@ export class PostgresRepository {
     return (res.rowCount ?? 0) > 0;
   }
 
+  async updateTargetTtl(
+    id: string,
+    update: {
+      lastLedgerChecked: number;
+      liveUntilLedger: number | null;
+      estimatedExpiresAt: string | null;
+      status: TtlStatus;
+    },
+  ): Promise<WatchTarget | null> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query(
+      `UPDATE targets SET
+        last_ledger_checked = $1,
+        live_until_ledger = $2,
+        estimated_expires_at = $3,
+        status = $4,
+        updated_at = $5
+      WHERE id = $6`,
+      [
+        update.lastLedgerChecked,
+        update.liveUntilLedger,
+        update.estimatedExpiresAt,
+        update.status,
+        now,
+        id,
+      ],
+    );
+    if ((res.rowCount ?? 0) === 0) return null;
+    return this.getTarget(id);
+  }
+
   async recordSnapshot(input: Omit<TtlSnapshot, "id" | "checkedAt">): Promise<TtlSnapshot> {
     const id = crypto.randomUUID();
     const checkedAt = new Date().toISOString();
@@ -304,6 +337,14 @@ export class PostgresRepository {
       ],
     );
     return { id, checkedAt, ...input };
+  }
+
+  async listSnapshots(targetId: string, limit = 50): Promise<TtlSnapshot[]> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      "SELECT * FROM ttl_snapshots WHERE target_id = $1 ORDER BY checked_at DESC LIMIT $2",
+      [targetId, limit],
+    );
+    return res.rows.map(mapSnapshot);
   }
 
   async recordAction(input: CreateActionInput): Promise<AutopilotAction> {
@@ -338,6 +379,14 @@ export class PostgresRepository {
       reason: input.reason ?? null,
       createdAt,
     };
+  }
+
+  async listActions(limit = 50): Promise<AutopilotAction[]> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      "SELECT * FROM actions ORDER BY created_at DESC LIMIT $1",
+      [limit],
+    );
+    return res.rows.map(mapAction);
   }
 
   async recordSpend(input: {
@@ -397,6 +446,27 @@ export class PostgresRepository {
     };
   }
 
+  async getChannel(id: string): Promise<NotificationChannel | null> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      "SELECT * FROM notification_channels WHERE id = $1",
+      [id],
+    );
+    const row = res.rows[0];
+    return row ? mapChannel(row) : null;
+  }
+
+  async listChannels(): Promise<NotificationChannel[]> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      "SELECT * FROM notification_channels ORDER BY created_at DESC",
+    );
+    return res.rows.map(mapChannel);
+  }
+
+  async deleteChannel(id: string): Promise<boolean> {
+    const res = await this.pool.query("DELETE FROM notification_channels WHERE id = $1", [id]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async enqueueAlert(input: {
     channelId: string;
     dedupKey: string;
@@ -442,6 +512,67 @@ export class PostgresRepository {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  async listDueAlerts(limit = 50): Promise<AlertOutboxEntry[]> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT * FROM alert_outbox
+       WHERE status = 'pending' AND next_retry_at <= $1
+       ORDER BY created_at ASC
+       LIMIT $2`,
+      [now, limit],
+    );
+    return res.rows.map(mapOutbox);
+  }
+
+  async markAlertDelivered(id: string): Promise<void> {
+    const now = new Date().toISOString();
+    await this.pool.query(
+      "UPDATE alert_outbox SET status = 'delivered', attempts = attempts + 1, last_error = NULL, updated_at = $1 WHERE id = $2",
+      [now, id],
+    );
+  }
+
+  async markAlertFailure(
+    id: string,
+    errorMessage: string,
+    backoffMs: number,
+    deadLetter: boolean,
+  ): Promise<void> {
+    const now = Date.now();
+    const updatedAt = new Date(now).toISOString();
+    const nextRetryAt = new Date(now + backoffMs).toISOString();
+    await this.pool.query(
+      `UPDATE alert_outbox
+       SET status = $1, attempts = attempts + 1, last_error = $2, next_retry_at = $3, updated_at = $4
+       WHERE id = $5`,
+      [deadLetter ? "dead_letter" : "pending", errorMessage, nextRetryAt, updatedAt, id],
+    );
+  }
+
+  async listDeadLetterAlerts(limit = 50): Promise<AlertOutboxEntry[]> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT * FROM alert_outbox
+       WHERE status = 'dead_letter'
+       ORDER BY updated_at DESC
+       LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map(mapOutbox);
+  }
+
+  async retryDeadLetterAlert(id: string): Promise<AlertOutboxEntry | null> {
+    const now = new Date().toISOString();
+    const res = await this.pool.query<Record<string, unknown>>(
+      `UPDATE alert_outbox
+       SET status = 'pending', attempts = 0, next_retry_at = $1, updated_at = $2
+       WHERE id = $3 AND status = 'dead_letter'
+       RETURNING *`,
+      [now, now, id],
+    );
+    const row = res.rows[0];
+    return row ? mapOutbox(row) : null;
   }
 
   async ping(): Promise<boolean> {
@@ -490,4 +621,92 @@ function mapTarget(row: Record<string, unknown>): WatchTarget {
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
   };
+}
+
+function mapSnapshot(row: Record<string, unknown>): TtlSnapshot {
+  return {
+    id: String(row.id),
+    targetId: String(row.target_id),
+    ledgerSequence: Number(row.ledger_sequence),
+    liveUntilLedger: row.live_until_ledger === null ? null : Number(row.live_until_ledger),
+    ledgersRemaining: row.ledgers_remaining === null ? null : Number(row.ledgers_remaining),
+    status: row.status as TtlSnapshot["status"],
+    checkedAt: new Date(String(row.checked_at)).toISOString(),
+  };
+}
+
+function parseJsonValue<T>(raw: unknown): T {
+  return typeof raw === "string" ? (JSON.parse(raw) as T) : (raw as T);
+}
+
+function mapAction(row: Record<string, unknown>): AutopilotAction {
+  return {
+    id: String(row.id),
+    network: row.network as StellarNetwork,
+    kind: row.kind as AutopilotAction["kind"],
+    status: row.status as AutopilotAction["status"],
+    keyCount: Number(row.key_count),
+    targetIds: parseJsonValue<string[]>(row.target_ids_json),
+    txHash: row.tx_hash ? String(row.tx_hash) : null,
+    feeStroops: row.fee_stroops === null ? null : Number(row.fee_stroops),
+    reason: row.reason ? String(row.reason) : null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+function mapChannel(row: Record<string, unknown>): NotificationChannel {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    type: row.type as NotificationChannel["type"],
+    config: parseJsonValue<Record<string, unknown>>(row.config_json),
+    enabled: Boolean(row.enabled),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+function mapOutbox(row: Record<string, unknown>): AlertOutboxEntry {
+  return {
+    id: String(row.id),
+    channelId: String(row.channel_id),
+    dedupKey: String(row.dedup_key),
+    payload: parseJsonValue<AlertEvent>(row.payload_json),
+    status: row.status as AlertOutboxEntry["status"],
+    attempts: Number(row.attempts),
+    maxRetries: Number(row.max_retries),
+    lastError: row.last_error ? String(row.last_error) : null,
+    nextRetryAt: new Date(String(row.next_retry_at)).toISOString(),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+export async function createPostgresRepository(
+  databaseUrl: string,
+  poolFactory?: (url: string) => Promise<PgPoolLike>,
+): Promise<PostgresRepository> {
+  if (!databaseUrl && !poolFactory) {
+    throw new Error("DATABASE_URL is required when DB_DRIVER=postgres");
+  }
+
+  let pool: PgPoolLike;
+  if (poolFactory) {
+    pool = await poolFactory(databaseUrl);
+  } else {
+    let pgMod: { Pool: new (opts: { connectionString: string }) => PgPoolLike };
+    try {
+      pgMod = await (Function('return import("pg")')() as Promise<{
+        Pool: new (opts: { connectionString: string }) => PgPoolLike;
+      }>);
+    } catch {
+      throw new Error(
+        'PostgreSQL driver "pg" is not installed. Install it with `pnpm add pg` to use DB_DRIVER=postgres.',
+      );
+    }
+    pool = new pgMod.Pool({ connectionString: databaseUrl });
+  }
+
+  const repo = new PostgresRepository(pool);
+  await repo.migrate();
+  return repo;
 }

@@ -87,12 +87,15 @@ export class AlertDispatcher {
     this.defaultEmailFrom = options.defaultEmailFrom;
   }
 
-  enqueueForAllChannels(event: AlertEvent, cooldownSeconds = 3600): AlertOutboxEntry[] {
-    const channels = this.repo.listChannels().filter((c) => c.enabled);
+  async enqueueForAllChannels(
+    event: AlertEvent,
+    cooldownSeconds = 3600,
+  ): Promise<AlertOutboxEntry[]> {
+    const channels = (await this.repo.listChannels()).filter((c) => c.enabled);
     const created: AlertOutboxEntry[] = [];
     for (const channel of channels) {
       const dedupKey = `${channel.id}:${event.network}:${event.targetId}:${event.status}`;
-      const entry = this.repo.enqueueAlert({
+      const entry = await this.repo.enqueueAlert({
         channelId: channel.id,
         dedupKey,
         payload: event,
@@ -106,13 +109,13 @@ export class AlertDispatcher {
 
   async flushDue(limit = 50): Promise<DispatchSummary> {
     const summary: DispatchSummary = { attempted: 0, delivered: 0, retried: 0, deadLettered: 0 };
-    const due = this.repo.listDueAlerts(limit);
+    const due = await this.repo.listDueAlerts(limit);
 
     for (const item of due) {
       summary.attempted += 1;
-      const channel = this.repo.getChannel(item.channelId);
+      const channel = await this.repo.getChannel(item.channelId);
       if (!channel) {
-        this.repo.markAlertFailure(item.id, "Channel no longer exists", 0, true);
+        await this.repo.markAlertFailure(item.id, "Channel no longer exists", 0, true);
         summary.deadLettered += 1;
         continue;
       }
@@ -122,14 +125,14 @@ export class AlertDispatcher {
           this.customNotifiers.get(channel.id) ??
           buildNotifier(channel, this.emailTransport, this.defaultEmailFrom);
         await notifier.send(item.payload);
-        this.repo.markAlertDelivered(item.id);
+        await this.repo.markAlertDelivered(item.id);
         summary.delivered += 1;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Delivery failed";
         const nextAttempt = item.attempts + 1;
         const deadLetter = nextAttempt >= item.maxRetries;
         const backoffMs = this.baseBackoffMs * 2 ** item.attempts;
-        this.repo.markAlertFailure(item.id, message, backoffMs, deadLetter);
+        await this.repo.markAlertFailure(item.id, message, backoffMs, deadLetter);
         if (deadLetter) {
           summary.deadLettered += 1;
           logger.error({ alertId: item.id, channelId: channel.id, message }, "Alert dead-lettered");

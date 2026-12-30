@@ -91,8 +91,8 @@ describe("AlertDispatcher, outbox dedup, DLQ, and API", () => {
       });
 
       // Enqueue twice with cooldown -> second is deduplicated
-      expect(dispatcher.enqueueForAllChannels(sampleEvent, 3600)).toHaveLength(1);
-      expect(dispatcher.enqueueForAllChannels(sampleEvent, 3600)).toHaveLength(0);
+      expect(await dispatcher.enqueueForAllChannels(sampleEvent, 3600)).toHaveLength(1);
+      expect(await dispatcher.enqueueForAllChannels(sampleEvent, 3600)).toHaveLength(0);
 
       // Attempt 1 -> retry
       const r1 = await dispatcher.flushDue();
