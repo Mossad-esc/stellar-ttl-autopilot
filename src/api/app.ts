@@ -238,6 +238,32 @@ export function createApp({
     registers: [registry],
   });
 
+  const dlqGauge = new client.Gauge({
+    name: "ttl_autopilot_alerts_dlq_total",
+    help: "Number of dead-lettered alerts awaiting retry",
+    registers: [registry],
+  });
+
+  const pendingAlertsGauge = new client.Gauge({
+    name: "ttl_autopilot_alerts_pending_total",
+    help: "Number of due pending alerts in outbox",
+    registers: [registry],
+  });
+
+  const dailySpendGauge = new client.Gauge({
+    name: "ttl_autopilot_daily_spend_stroops",
+    help: "UTC daily fee spend in stroops per network",
+    labelNames: ["network"] as const,
+    registers: [registry],
+  });
+
+  const actionsGauge = new client.Gauge({
+    name: "ttl_autopilot_actions_recent_total",
+    help: "Count of recent extend/restore actions by network, kind, and status",
+    labelNames: ["network", "kind", "status"] as const,
+    registers: [registry],
+  });
+
   app.disable("x-powered-by");
   app.use(helmet());
   app.use(cors());
@@ -248,6 +274,36 @@ export function createApp({
       autoLogging: config.NODE_ENV !== "test",
     }),
   );
+
+  const rateBuckets = new Map<string, { count: number; resetAtMs: number }>();
+  const rateLimitMutating = (req: Request, res: Response, next: NextFunction): void => {
+    if (
+      config.RATE_LIMIT_MAX_REQUESTS <= 0 ||
+      req.method === "GET" ||
+      req.method === "HEAD" ||
+      req.method === "OPTIONS"
+    ) {
+      next();
+      return;
+    }
+    const clientKey = req.ip || req.socket.remoteAddress || "unknown";
+    const now = Date.now();
+    const existing = rateBuckets.get(clientKey);
+    if (!existing || existing.resetAtMs <= now) {
+      rateBuckets.set(clientKey, { count: 1, resetAtMs: now + config.RATE_LIMIT_WINDOW_MS });
+      next();
+      return;
+    }
+    existing.count += 1;
+    if (existing.count > config.RATE_LIMIT_MAX_REQUESTS) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAtMs - now) / 1000));
+      res.set("Retry-After", String(retryAfterSec));
+      res.status(429).json({ success: false, error: "Too many requests" });
+      return;
+    }
+    next();
+  };
+  app.use("/api/v1", rateLimitMutating);
 
   const requireApiKey = (req: Request, res: Response, next: NextFunction): void => {
     if (!config.API_KEY) {
@@ -307,6 +363,31 @@ export function createApp({
         const [network = "unknown", status = "unknown"] = key.split(":");
         targetsGauge.set({ network, status }, count);
       }
+
+      const [dlqAlerts, dueAlerts, recentActions] = await Promise.all([
+        repo.listDeadLetterAlerts(200),
+        repo.listDueAlerts(200),
+        repo.listActions(200),
+      ]);
+      dlqGauge.set(dlqAlerts.length);
+      pendingAlertsGauge.set(dueAlerts.length);
+
+      dailySpendGauge.reset();
+      for (const network of ["testnet", "mainnet", "futurenet"] as const) {
+        dailySpendGauge.set({ network }, await repo.getDailySpendStroops(network));
+      }
+
+      actionsGauge.reset();
+      const actionCounts = new Map<string, number>();
+      for (const action of recentActions) {
+        const key = `${action.network}:${action.kind}:${action.status}`;
+        actionCounts.set(key, (actionCounts.get(key) ?? 0) + 1);
+      }
+      for (const [key, count] of actionCounts) {
+        const [network = "unknown", kind = "unknown", status = "unknown"] = key.split(":");
+        actionsGauge.set({ network, kind, status }, count);
+      }
+
       res.set("Content-Type", registry.contentType);
       res.send(await registry.metrics());
     } catch (err) {

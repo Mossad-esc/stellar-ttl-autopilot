@@ -43,6 +43,55 @@ describe("stellar-ttl-autopilot API", () => {
       const metrics = await request(app).get("/metrics");
       expect(metrics.status).toBe(200);
       expect(metrics.text).toContain("ttl_autopilot_targets_total");
+      expect(metrics.text).toContain("ttl_autopilot_alerts_dlq_total");
+      expect(metrics.text).toContain("ttl_autopilot_daily_spend_stroops");
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("rate-limits mutating API requests when RATE_LIMIT_MAX_REQUESTS is exceeded", async () => {
+    const config = loadEnv({
+      NODE_ENV: "test",
+      SQLITE_PATH: ":memory:",
+      RATE_LIMIT_WINDOW_MS: "60000",
+      RATE_LIMIT_MAX_REQUESTS: "2",
+    });
+    const repo = new SqliteRepository(":memory:");
+    const rpcPool = new RpcPool({ testnet: [], mainnet: [], futurenet: [] });
+    const app = createApp({ config, repo, rpcPool });
+    try {
+      const p1 = await request(app).post("/api/v1/policies").send({
+        name: "rl-1",
+        warnLedgers: 1000,
+        criticalLedgers: 200,
+        autoExtendLedgers: 400,
+        targetTtlLedgers: 50000,
+      });
+      expect(p1.status).toBe(201);
+
+      const p2 = await request(app).post("/api/v1/policies").send({
+        name: "rl-2",
+        warnLedgers: 1000,
+        criticalLedgers: 200,
+        autoExtendLedgers: 400,
+        targetTtlLedgers: 50000,
+      });
+      expect(p2.status).toBe(201);
+
+      const p3 = await request(app).post("/api/v1/policies").send({
+        name: "rl-3",
+        warnLedgers: 1000,
+        criticalLedgers: 200,
+        autoExtendLedgers: 400,
+        targetTtlLedgers: 50000,
+      });
+      expect(p3.status).toBe(429);
+      expect(p3.headers["retry-after"]).toBeTruthy();
+
+      // GET endpoints remain unrestricted
+      const list = await request(app).get("/api/v1/policies");
+      expect(list.status).toBe(200);
     } finally {
       repo.close();
     }
