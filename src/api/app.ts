@@ -193,10 +193,12 @@ export interface AppDependencies {
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.message.includes("UNIQUE constraint failed")) return true;
-  const code = (err as { code?: string }).code;
-  return code === "23505";
+  if (typeof err !== "object" || err === null) return false;
+  const record = err as { message?: unknown; code?: unknown };
+  if (typeof record.message === "string" && record.message.includes("UNIQUE constraint failed")) {
+    return true;
+  }
+  return record.code === "23505" || record.code === "SQLITE_CONSTRAINT_UNIQUE";
 }
 
 function safeEqual(a: string, b: string): boolean {
