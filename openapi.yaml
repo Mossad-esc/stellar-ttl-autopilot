@@ -215,7 +215,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [unknown, ok, warn, critical, archived]
+            enum: [unknown, ok, warn, critical, archived, expired_temporary]
         - name: policyId
           in: query
           schema:
@@ -224,14 +224,24 @@ paths:
         "200":
           description: List of watched targets
     post:
-      summary: Register a contract instance or ledger key target
+      summary: Register a contract instance, contract code (wasmHash/keyXdr), or ledger key target
       responses:
         "201":
-          description: Created target
+          description: Created target (with optional relatedTargets when includeWasmCode=true)
         "400":
           description: Invalid target payload
         "409":
           description: Target already exists
+  /api/v1/targets/import-footprint:
+    post:
+      summary: Import ledger keys from a Soroban transaction footprint
+      responses:
+        "201":
+          description: Imported and skipped target counts
+        "400":
+          description: Invalid import payload
+        "422":
+          description: Transaction simulation failed
   /api/v1/targets/{id}:
     get:
       summary: Get a watched target and recent TTL snapshots

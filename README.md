@@ -43,10 +43,11 @@ flowchart LR
 ## Features
 
 - **Multi-network RPC failover** — configure comma-separated RPC URLs per network (`testnet`, `mainnet`, `futurenet`) with automatic failover and circuit breaking (`src/rpc/pool.ts`).
-- **Flexible target registration** — watch Soroban contract IDs (auto-deriving instance `LedgerKey` XDR), Wasm code keys, or arbitrary `LedgerKey` XDRs (`src/rpc/keyResolver.ts`).
+- **Flexible target registration & discovery** — watch Soroban contract IDs (auto-deriving instance `LedgerKey` XDR and optionally discovering companion Wasm code via `includeWasmCode: true`), Wasm code keys (`wasmHash` or `keyXdr`), arbitrary `LedgerKey` XDRs, or bulk-import keys from transaction footprints via `POST /api/v1/targets/import-footprint` (`src/rpc/keyResolver.ts`).
+- **Durability-aware TTL evaluation** — distinguishes restorable persistent/code entries (`archived`) from non-restorable temporary entries (`expired_temporary`) so expired temporary entries never trigger futile restore loops (`src/policy/evaluator.ts`).
 - **Batched ledger polling** — fetches TTLs in 200-key chunks via `getLedgerEntries`, persists historical snapshots, and estimates expiry timestamps (`src/rpc/ledgerReader.ts`, `src/worker/poller.ts`).
-- **Unsigned XDR builder & footprint batcher** — deduplicates and splits keys into bounded batches and generates unsigned `ExtendFootprintTTL` and `RestoreFootprint` envelopes (`src/policy/batcher.ts`, `src/tx/builder.ts`).
-- **Opt-in auto-signing with guardrails** — pluggable `Signer` interface with `EnvSecretKeySigner`, `AUTO_SIGN_ENABLED=false` default, `DRY_RUN=true` default, policy allowlisting, `MAX_FEE_STROOPS_PER_TX`, and atomic `DAILY_XLM_SPEND_CAP` enforcement (`src/tx/guardrails.ts`, `src/worker/autoSubmitter.ts`).
+- **Unsigned XDR builder & footprint batcher** — deduplicates and splits keys into bounded batches, generates unsigned `ExtendFootprintTTL` and `RestoreFootprint` envelopes, and optionally simulates & assembles resource footprints via `simulate: true` (`src/policy/batcher.ts`, `src/tx/builder.ts`).
+- **Opt-in auto-signing with guardrails & confirmation** — pluggable `Signer` interface with `EnvSecretKeySigner` and `WebhookSigner` (for KMS/Vault/HSM), `AUTO_SIGN_ENABLED=false` default, `DRY_RUN=true` default, policy allowlisting, `MAX_FEE_STROOPS_PER_TX`, atomic `DAILY_XLM_SPEND_CAP` enforcement, multi-batch sequence tracking, and `getTransaction` confirmation polling (`src/tx/guardrails.ts`, `src/worker/autoSubmitter.ts`).
 - **Reliable alert outbox & DLQ** — cooldown deduplication, exponential backoff retries, dead-letter inspection/retry API, and 4 built-in channels:
   - Generic HMAC-SHA256 signed webhooks (`X-TTL-Signature`, `X-TTL-Timestamp`, `X-TTL-Event-Id`)
   - Slack / Discord incoming webhooks
@@ -115,7 +116,11 @@ Copy `.env.example` to `.env` and customize as needed:
 | `FOOTPRINT_ENGINE_API_KEY` | _(empty)_                             | Optional API key for `stellar-footprint-engine`                |
 | `AUTO_SIGN_ENABLED`        | `false`                               | Master switch for automatic transaction signing                |
 | `DRY_RUN`                  | `true`                                | Simulate and log auto-submit batches without submitting        |
+| `SIGNER_TYPE`              | `env`                                 | `env` (`EnvSecretKeySigner`) or `webhook` (`WebhookSigner`)    |
 | `SIGNER_SECRET_KEY`        | _(empty)_                             | Ed25519 secret key for `EnvSecretKeySigner`                    |
+| `SIGNER_WEBHOOK_URL`       | _(empty)_                             | Signing endpoint URL for `WebhookSigner` (KMS/Vault/HSM)       |
+| `SIGNER_PUBLIC_KEY`        | _(empty)_                             | Stellar Ed25519 public key for `WebhookSigner`                 |
+| `SIGNER_WEBHOOK_SECRET`    | _(empty)_                             | Optional HMAC-SHA256 secret for `WebhookSigner` requests       |
 | `MAX_FEE_STROOPS_PER_TX`   | `1000000`                             | Per-transaction fee ceiling in stroops                         |
 | `DAILY_XLM_SPEND_CAP`      | `10`                                  | Daily XLM spend cap per network (enforced via `spend_ledger`)  |
 | `SMTP_HOST`                | _(empty)_                             | SMTP server host to enable email alert delivery                |
@@ -131,32 +136,33 @@ Copy `.env.example` to `.env` and customize as needed:
 
 Full schema: [`openapi.yaml`](openapi.yaml). When `API_KEY` is set, include `x-api-key: <your-key>` on mutating requests.
 
-| Method & Path                       | Description                                                                           |
-| ----------------------------------- | ------------------------------------------------------------------------------------- |
-| `GET /api/v1/health/live`           | Liveness probe                                                                        |
-| `GET /api/v1/health/ready`          | Readiness probe (verifies database connectivity)                                      |
-| `GET /metrics`                      | Prometheus metrics (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`) |
-| `GET /api/v1/rpc/status`            | Per-network RPC pool request, error, latency, and circuit-breaker status              |
-| `GET /api/v1/policies`              | List TTL policies                                                                     |
-| `POST /api/v1/policies`             | Create a TTL policy                                                                   |
-| `GET /api/v1/policies/:id`          | Fetch a policy                                                                        |
-| `PATCH /api/v1/policies/:id`        | Update a policy                                                                       |
-| `DELETE /api/v1/policies/:id`       | Delete a policy                                                                       |
-| `GET /api/v1/targets`               | List watched targets (filter by `network`, `status`, `policyId`)                      |
-| `POST /api/v1/targets`              | Register a contract instance, contract code, or raw ledger key                        |
-| `GET /api/v1/targets/:id`           | Fetch target details and recent TTL snapshots                                         |
-| `DELETE /api/v1/targets/:id`        | Delete a target                                                                       |
-| `POST /api/v1/checks/run`           | Trigger an immediate TTL check across all or filtered targets                         |
-| `POST /api/v1/tx/build-extend`      | Build an unsigned `ExtendFootprintTTL` transaction XDR                                |
-| `POST /api/v1/tx/build-restore`     | Build an unsigned `RestoreFootprint` transaction XDR                                  |
-| `GET /api/v1/actions`               | List recent extend/restore actions and audit entries                                  |
-| `GET /api/v1/spend`                 | Show daily XLM spend vs configured caps per network                                   |
-| `GET /api/v1/channels`              | List notification channels (sensitive fields redacted)                                |
-| `POST /api/v1/channels`             | Register a `webhook`, `slack`, `email`, or `pagerduty` channel                        |
-| `DELETE /api/v1/channels/:id`       | Delete a notification channel                                                         |
-| `POST /api/v1/channels/:id/test`    | Enqueue and dispatch a synthetic test alert                                           |
-| `GET /api/v1/alerts/dlq`            | Inspect dead-lettered alerts                                                          |
-| `POST /api/v1/alerts/dlq/:id/retry` | Reset a dead-lettered alert to `pending` for retry                                    |
+| Method & Path                           | Description                                                                                                               |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/health/live`               | Liveness probe                                                                                                            |
+| `GET /api/v1/health/ready`              | Readiness probe (verifies database connectivity)                                                                          |
+| `GET /metrics`                          | Prometheus metrics (`ttl_autopilot_targets_total`, `ttl_autopilot_ledgers_remaining`)                                     |
+| `GET /api/v1/rpc/status`                | Per-network RPC pool request, error, latency, and circuit-breaker status                                                  |
+| `GET /api/v1/policies`                  | List TTL policies                                                                                                         |
+| `POST /api/v1/policies`                 | Create a TTL policy                                                                                                       |
+| `GET /api/v1/policies/:id`              | Fetch a policy                                                                                                            |
+| `PATCH /api/v1/policies/:id`            | Update a policy                                                                                                           |
+| `DELETE /api/v1/policies/:id`           | Delete a policy                                                                                                           |
+| `GET /api/v1/targets`                   | List watched targets (filter by `network`, `status`, `policyId`)                                                          |
+| `POST /api/v1/targets`                  | Register a contract instance (with optional `includeWasmCode`), `contract_code` (`wasmHash` or `keyXdr`), or `ledger_key` |
+| `POST /api/v1/targets/import-footprint` | Import ledger keys from a Soroban transaction footprint (`FootprintEngineAdapter` or RPC simulation)                      |
+| `GET /api/v1/targets/:id`               | Fetch target details and recent TTL snapshots                                                                             |
+| `DELETE /api/v1/targets/:id`            | Delete a target                                                                                                           |
+| `POST /api/v1/checks/run`               | Trigger an immediate TTL check across all or filtered targets                                                             |
+| `POST /api/v1/tx/build-extend`          | Build an unsigned `ExtendFootprintTTL` transaction XDR (pass `simulate: true` to assemble)                                |
+| `POST /api/v1/tx/build-restore`         | Build an unsigned `RestoreFootprint` transaction XDR (pass `simulate: true` to assemble)                                  |
+| `GET /api/v1/actions`                   | List recent extend/restore actions and audit entries                                                                      |
+| `GET /api/v1/spend`                     | Show daily XLM spend vs configured caps per network                                                                       |
+| `GET /api/v1/channels`                  | List notification channels (sensitive fields redacted)                                                                    |
+| `POST /api/v1/channels`                 | Register a `webhook`, `slack`, `email`, or `pagerduty` channel                                                            |
+| `DELETE /api/v1/channels/:id`           | Delete a notification channel                                                                                             |
+| `POST /api/v1/channels/:id/test`        | Enqueue and dispatch a synthetic test alert                                                                               |
+| `GET /api/v1/alerts/dlq`                | Inspect dead-lettered alerts                                                                                              |
+| `POST /api/v1/alerts/dlq/:id/retry`     | Reset a dead-lettered alert to `pending` for retry                                                                        |
 
 ### Example: Create a Policy, Watch a Contract & Run a Check
 
