@@ -8,6 +8,10 @@ export interface TtlEvaluation {
   estimatedExpiresAt: string | null;
 }
 
+export interface EvaluateTtlOptions {
+  restorable?: boolean;
+}
+
 const DEFAULT_SECONDS_PER_LEDGER = 5.5;
 
 export function evaluateTtl(
@@ -23,8 +27,18 @@ export function evaluateTtl(
   > | null,
   secondsPerLedger = DEFAULT_SECONDS_PER_LEDGER,
   nowMs = Date.now(),
+  options: EvaluateTtlOptions = {},
 ): TtlEvaluation {
   if (liveUntilLedger === null || liveUntilLedger <= currentLedger) {
+    if (options.restorable === false) {
+      return {
+        status: "expired_temporary",
+        ledgersRemaining: 0,
+        shouldAutoExtend: false,
+        shouldAutoRestore: false,
+        estimatedExpiresAt: null,
+      };
+    }
     return {
       status: "archived",
       ledgersRemaining: 0,

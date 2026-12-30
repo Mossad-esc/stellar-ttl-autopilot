@@ -9,6 +9,7 @@ import type {
 } from "../db/types";
 import type { AlertDispatcher } from "../notifications/dispatcher";
 import { evaluateTtl } from "../policy/evaluator";
+import { isRestorableLedgerKey } from "../rpc/keyResolver";
 import { readLedgerTtls } from "../rpc/ledgerReader";
 import type { RpcPool } from "../rpc/pool";
 import { logger } from "../utils/logger";
@@ -62,7 +63,7 @@ export class TtlPoller {
       logger.warn("Skipping TTL poll run because a previous run is still in progress");
       return {
         checked: 0,
-        byStatus: { unknown: 0, ok: 0, warn: 0, critical: 0, archived: 0 },
+        byStatus: { unknown: 0, ok: 0, warn: 0, critical: 0, archived: 0, expired_temporary: 0 },
         autoExtendCandidates: [],
         autoRestoreCandidates: [],
         errors: [],
@@ -73,7 +74,7 @@ export class TtlPoller {
     this.inFlight = true;
     const summary: PollRunSummary = {
       checked: 0,
-      byStatus: { unknown: 0, ok: 0, warn: 0, critical: 0, archived: 0 },
+      byStatus: { unknown: 0, ok: 0, warn: 0, critical: 0, archived: 0, expired_temporary: 0 },
       autoExtendCandidates: [],
       autoRestoreCandidates: [],
       errors: [],
@@ -81,11 +82,11 @@ export class TtlPoller {
     };
 
     try {
-      const targets = this.repo.listTargets(filter);
+      const targets = await this.repo.listTargets(filter);
       if (targets.length === 0) return summary;
 
       const policiesById = new Map<string, Policy>();
-      for (const policy of this.repo.listPolicies()) {
+      for (const policy of await this.repo.listPolicies()) {
         policiesById.set(policy.id, policy);
       }
 
@@ -108,16 +109,26 @@ export class TtlPoller {
           for (const target of netTargets) {
             const liveUntilLedger = liveUntilByKeyXdr.get(target.keyXdr) ?? null;
             const policy = target.policyId ? (policiesById.get(target.policyId) ?? null) : null;
-            const evaluation = evaluateTtl(latestLedger, liveUntilLedger, policy);
+            const restorable = isRestorableLedgerKey(target.keyXdr);
+            const evaluation = evaluateTtl(
+              latestLedger,
+              liveUntilLedger,
+              policy,
+              undefined,
+              undefined,
+              {
+                restorable,
+              },
+            );
 
-            this.repo.updateTargetTtl(target.id, {
+            await this.repo.updateTargetTtl(target.id, {
               lastLedgerChecked: latestLedger,
               liveUntilLedger,
               estimatedExpiresAt: evaluation.estimatedExpiresAt,
               status: evaluation.status,
             });
 
-            this.repo.recordSnapshot({
+            await this.repo.recordSnapshot({
               targetId: target.id,
               ledgerSequence: latestLedger,
               liveUntilLedger,
@@ -138,11 +149,15 @@ export class TtlPoller {
               this.dispatcher &&
               (evaluation.status === "warn" ||
                 evaluation.status === "critical" ||
-                evaluation.status === "archived")
+                evaluation.status === "archived" ||
+                evaluation.status === "expired_temporary")
             ) {
-              const severity = evaluation.status === "warn" ? "warn" : "critical";
+              const severity =
+                evaluation.status === "warn" || evaluation.status === "expired_temporary"
+                  ? "warn"
+                  : "critical";
               const label = target.label ?? target.contractId ?? target.id;
-              this.dispatcher.enqueueForAllChannels(
+              await this.dispatcher.enqueueForAllChannels(
                 {
                   id: crypto.randomUUID(),
                   severity,
