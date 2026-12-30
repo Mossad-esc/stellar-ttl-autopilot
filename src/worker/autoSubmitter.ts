@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
-import { rpc, TransactionBuilder } from "@stellar/stellar-sdk";
+import { TransactionBuilder } from "@stellar/stellar-sdk";
 import { NETWORK_PASSPHRASES, type StellarNetwork } from "../config/networks";
 import type { ActionKind, AutopilotRepository, Policy, WatchTarget } from "../db/types";
 import type { AlertDispatcher } from "../notifications/dispatcher";
 import { batchLedgerKeys } from "../policy/batcher";
 import type { RpcPool } from "../rpc/pool";
-import { buildExtendFootprintTx, buildRestoreFootprintTx } from "../tx/builder";
+import {
+  buildExtendFootprintTx,
+  buildRestoreFootprintTx,
+  simulateAndAssembleTx,
+} from "../tx/builder";
 import { evaluateGuardrails, type GuardrailConfig } from "../tx/guardrails";
 import type { Signer } from "../tx/types";
 import { logger } from "../utils/logger";
@@ -13,6 +17,7 @@ import { logger } from "../utils/logger";
 export interface AutoSubmitSummary {
   batchesProcessed: number;
   submitted: number;
+  confirmed: number;
   dryRun: number;
   blocked: number;
   failed: number;
@@ -23,6 +28,8 @@ export interface AutoSubmitterOptions {
   signer?: Signer;
   dispatcher?: AlertDispatcher;
   feeStroops?: string;
+  confirmTimeoutMs?: number;
+  confirmPollIntervalMs?: number;
 }
 
 /**
@@ -41,18 +48,20 @@ export class AutoSubmitter {
     const summary: AutoSubmitSummary = {
       batchesProcessed: 0,
       submitted: 0,
+      confirmed: 0,
       dryRun: 0,
       blocked: 0,
       failed: 0,
     };
 
     const policiesById = new Map<string, Policy>();
-    for (const p of this.repo.listPolicies()) {
+    for (const p of await this.repo.listPolicies()) {
       policiesById.set(p.id, p);
     }
 
-    await this.handleKind("extend", extendIds, policiesById, summary);
-    await this.handleKind("restore", restoreIds, policiesById, summary);
+    const nextSeqByNetwork = new Map<StellarNetwork, bigint>();
+    await this.handleKind("extend", extendIds, policiesById, nextSeqByNetwork, summary);
+    await this.handleKind("restore", restoreIds, policiesById, nextSeqByNetwork, summary);
     return summary;
   }
 
@@ -60,13 +69,14 @@ export class AutoSubmitter {
     kind: ActionKind,
     targetIds: string[],
     policiesById: Map<string, Policy>,
+    nextSeqByNetwork: Map<StellarNetwork, bigint>,
     summary: AutoSubmitSummary,
   ): Promise<void> {
     if (targetIds.length === 0) return;
 
     const groups = new Map<string, WatchTarget[]>();
     for (const id of targetIds) {
-      const target = this.repo.getTarget(id);
+      const target = await this.repo.getTarget(id);
       if (!target) continue;
       const groupKey = `${target.network}:${target.policyId ?? "none"}`;
       const list = groups.get(groupKey) ?? [];
@@ -99,7 +109,7 @@ export class AutoSubmitter {
             ? Boolean(policy?.autoExtendEnabled)
             : Boolean(policy?.autoRestoreEnabled);
 
-        const spentTodayStroops = this.repo.getDailySpendStroops(network);
+        const spentTodayStroops = await this.repo.getDailySpendStroops(network);
         const estimatedFeeStroops = Number(this.options.feeStroops ?? 100);
         const decision = evaluateGuardrails(this.options.guardrails, {
           estimatedFeeStroops,
@@ -108,7 +118,7 @@ export class AutoSubmitter {
         });
 
         if (!decision.allowed) {
-          this.repo.recordAction({
+          await this.repo.recordAction({
             network,
             kind,
             status: "guardrail_blocked",
@@ -118,12 +128,12 @@ export class AutoSubmitter {
             reason: decision.reason,
           });
           summary.blocked += 1;
-          this.notifyBlocked(network, kind, batchTargetIds, decision.reason ?? "Blocked");
+          await this.notifyBlocked(network, kind, batchTargetIds, decision.reason ?? "Blocked");
           continue;
         }
 
         if (!this.options.signer) {
-          this.repo.recordAction({
+          await this.repo.recordAction({
             network,
             kind,
             status: "guardrail_blocked",
@@ -138,15 +148,21 @@ export class AutoSubmitter {
 
         try {
           const sourcePublicKey = this.options.signer.getPublicKey();
-          const account = await this.rpcPool.execute(network, (server) =>
-            server.getAccount(sourcePublicKey),
-          );
+          let currentSeq = nextSeqByNetwork.get(network);
+          if (currentSeq === undefined) {
+            const account = await this.rpcPool.execute(network, (server) =>
+              server.getAccount(sourcePublicKey),
+            );
+            currentSeq = BigInt(account.sequenceNumber());
+            nextSeqByNetwork.set(network, currentSeq);
+          }
+
           const built =
             kind === "extend"
               ? buildExtendFootprintTx({
                   network,
                   sourcePublicKey,
-                  sequence: account.sequenceNumber(),
+                  sequence: currentSeq.toString(),
                   keyXdrs: batch.keys,
                   extendToLedgers,
                   feeStroops: this.options.feeStroops,
@@ -154,22 +170,14 @@ export class AutoSubmitter {
               : buildRestoreFootprintTx({
                   network,
                   sourcePublicKey,
-                  sequence: account.sequenceNumber(),
+                  sequence: currentSeq.toString(),
                   keyXdrs: batch.keys,
                   feeStroops: this.options.feeStroops,
                 });
 
-          const unsignedTx = TransactionBuilder.fromXDR(built.txXdr, NETWORK_PASSPHRASES[network]);
-
           // Simulate to populate accurate Soroban resource footprint & fees before submission.
-          const simResult = await this.rpcPool.execute(network, (server) =>
-            server.simulateTransaction(unsignedTx),
-          );
-          if (rpc.Api.isSimulationError(simResult)) {
-            throw new Error(`Simulation failed: ${simResult.error}`);
-          }
-          const assembledTx = rpc.assembleTransaction(unsignedTx, simResult).build();
-          const simulatedFeeStroops = Number(assembledTx.fee);
+          const simulated = await simulateAndAssembleTx(this.rpcPool, network, built.txXdr);
+          const simulatedFeeStroops = simulated.estimatedFeeStroops;
 
           const postSimDecision = evaluateGuardrails(this.options.guardrails, {
             estimatedFeeStroops: simulatedFeeStroops,
@@ -177,7 +185,7 @@ export class AutoSubmitter {
             allTargetsAllowlisted: allAllowlisted,
           });
           if (!postSimDecision.allowed) {
-            this.repo.recordAction({
+            await this.repo.recordAction({
               network,
               kind,
               status: "guardrail_blocked",
@@ -187,12 +195,17 @@ export class AutoSubmitter {
               reason: postSimDecision.reason,
             });
             summary.blocked += 1;
-            this.notifyBlocked(network, kind, batchTargetIds, postSimDecision.reason ?? "Blocked");
+            await this.notifyBlocked(
+              network,
+              kind,
+              batchTargetIds,
+              postSimDecision.reason ?? "Blocked",
+            );
             continue;
           }
 
           if (postSimDecision.mode === "dry_run") {
-            this.repo.recordAction({
+            await this.repo.recordAction({
               network,
               kind,
               status: "dry_run",
@@ -207,7 +220,7 @@ export class AutoSubmitter {
 
           const signed = await this.options.signer.sign({
             network,
-            txXdr: assembledTx.toXDR(),
+            txXdr: simulated.txXdr,
             estimatedFeeStroops: simulatedFeeStroops,
             targetIds: batchTargetIds,
           });
@@ -216,7 +229,65 @@ export class AutoSubmitter {
             server.sendTransaction(tx),
           );
 
-          this.repo.recordAction({
+          if (sendRes.status !== "PENDING" && sendRes.status !== "DUPLICATE") {
+            nextSeqByNetwork.delete(network);
+            await this.repo.recordAction({
+              network,
+              kind,
+              status: "failed",
+              keyCount: built.keyCount,
+              targetIds: batchTargetIds,
+              txHash: sendRes.hash,
+              feeStroops: simulatedFeeStroops,
+              reason: `sendTransaction rejected with status ${sendRes.status}`,
+            });
+            summary.failed += 1;
+            continue;
+          }
+
+          // Advance sequence for subsequent batches on the same network in this run.
+          nextSeqByNetwork.set(network, currentSeq + 1n);
+
+          const confirmation = await this.waitForConfirmation(network, sendRes.hash);
+          if (confirmation.status === "FAILED") {
+            nextSeqByNetwork.delete(network);
+            await this.repo.recordAction({
+              network,
+              kind,
+              status: "failed",
+              keyCount: built.keyCount,
+              targetIds: batchTargetIds,
+              txHash: sendRes.hash,
+              feeStroops: simulatedFeeStroops,
+              reason: confirmation.reason ?? "Transaction failed on-chain",
+            });
+            summary.failed += 1;
+            continue;
+          }
+
+          if (confirmation.status === "SUCCESS") {
+            await this.repo.recordAction({
+              network,
+              kind,
+              status: "confirmed",
+              keyCount: built.keyCount,
+              targetIds: batchTargetIds,
+              txHash: sendRes.hash,
+              feeStroops: simulatedFeeStroops,
+              reason: "SUCCESS",
+            });
+            await this.repo.recordSpend({
+              network,
+              feeStroops: simulatedFeeStroops,
+              txHash: sendRes.hash,
+            });
+            summary.confirmed += 1;
+            summary.submitted += 1;
+            continue;
+          }
+
+          // Pending timeout (or mock without getTransaction): record submitted conservatively
+          await this.repo.recordAction({
             network,
             kind,
             status: "submitted",
@@ -226,15 +297,16 @@ export class AutoSubmitter {
             feeStroops: simulatedFeeStroops,
             reason: sendRes.status,
           });
-          this.repo.recordSpend({
+          await this.repo.recordSpend({
             network,
             feeStroops: simulatedFeeStroops,
             txHash: sendRes.hash,
           });
           summary.submitted += 1;
         } catch (err) {
+          nextSeqByNetwork.delete(network);
           const reason = err instanceof Error ? err.message : "Auto-submit error";
-          this.repo.recordAction({
+          await this.repo.recordAction({
             network,
             kind,
             status: "failed",
@@ -250,14 +322,47 @@ export class AutoSubmitter {
     }
   }
 
-  private notifyBlocked(
+  private async waitForConfirmation(
+    network: StellarNetwork,
+    txHash: string,
+  ): Promise<{ status: "SUCCESS" | "FAILED" | "TIMEOUT"; reason?: string }> {
+    const timeoutMs = this.options.confirmTimeoutMs ?? 30_000;
+    const pollIntervalMs = this.options.confirmPollIntervalMs ?? 1_000;
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() <= deadline) {
+      const txRes = await this.rpcPool.execute(network, async (server) => {
+        if (typeof server.getTransaction !== "function") {
+          return null;
+        }
+        return server.getTransaction(txHash);
+      });
+      if (txRes === null) {
+        return { status: "TIMEOUT" };
+      }
+      if (txRes.status === "SUCCESS") {
+        return { status: "SUCCESS" };
+      }
+      if (txRes.status === "FAILED") {
+        return { status: "FAILED", reason: "Soroban transaction failed in ledger execution" };
+      }
+      if (Date.now() + pollIntervalMs > deadline) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+
+    return { status: "TIMEOUT" };
+  }
+
+  private async notifyBlocked(
     network: StellarNetwork,
     kind: ActionKind,
     targetIds: string[],
     reason: string,
-  ): void {
+  ): Promise<void> {
     if (!this.options.dispatcher) return;
-    this.options.dispatcher.enqueueForAllChannels(
+    await this.options.dispatcher.enqueueForAllChannels(
       {
         id: crypto.randomUUID(),
         severity: "warn",

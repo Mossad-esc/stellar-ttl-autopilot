@@ -1,4 +1,4 @@
-import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import { Keypair, rpc, TransactionBuilder } from "@stellar/stellar-sdk";
 import request from "supertest";
 import { createApp } from "../api/app";
 import { loadEnv } from "../config/env";
@@ -10,7 +10,7 @@ import { buildContractInstanceKeyXdr } from "../rpc/keyResolver";
 import { RpcPool } from "../rpc/pool";
 import { buildExtendFootprintTx, buildRestoreFootprintTx } from "../tx/builder";
 import { evaluateGuardrails } from "../tx/guardrails";
-import { EnvSecretKeySigner } from "../tx/signer";
+import { EnvSecretKeySigner, WebhookSigner } from "../tx/signer";
 
 const CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
@@ -191,6 +191,78 @@ describe("tx builder, signer, API endpoints, and footprint adapter", () => {
       );
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("supports simulate=true on /api/v1/tx/build-extend and WebhookSigner", async () => {
+    const repo = new SqliteRepository(":memory:");
+    try {
+      const config = loadEnv({ NODE_ENV: "test", SQLITE_PATH: ":memory:" });
+      const rpcPool = new RpcPool({
+        testnet: ["https://mock-rpc.example"],
+        mainnet: [],
+        futurenet: [],
+      });
+      const kp = Keypair.random();
+      const keyXdr = buildContractInstanceKeyXdr(CONTRACT_ID);
+
+      jest.spyOn(rpc, "assembleTransaction").mockImplementation(
+        (tx) =>
+          ({
+            build: () => tx,
+          }) as never,
+      );
+      jest.spyOn(rpcPool, "execute").mockImplementation(async (_net, fn) => {
+        const fakeServer = {
+          simulateTransaction: async () => ({
+            id: "sim-1",
+            latestLedger: 1000,
+            minResourceFee: "0",
+            transactionData: "",
+            events: [],
+          }),
+        };
+        return fn(fakeServer as never);
+      });
+
+      const app = createApp({ config, repo, rpcPool });
+      const simRes = await request(app)
+        .post("/api/v1/tx/build-extend")
+        .send({
+          network: "testnet",
+          sourcePublicKey: kp.publicKey(),
+          sequence: "1",
+          keyXdrs: [keyXdr],
+          extendToLedgers: 10000,
+          simulate: true,
+        });
+      expect(simRes.status).toBe(200);
+      expect(simRes.body.data.simulated).toBe(true);
+
+      const signer = new WebhookSigner({
+        url: "https://kms.example/sign",
+        publicKey: kp.publicKey(),
+        secret: "webhook-secret",
+      });
+      const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue({
+        ok: true,
+        json: async () => ({ signedTxXdr: "SIGNED_XDR", signerPublicKey: kp.publicKey() }),
+      } as Response);
+      try {
+        const signed = await signer.sign({
+          network: "testnet",
+          txXdr: "UNSIGNED_XDR",
+          estimatedFeeStroops: 100,
+          targetIds: ["t-1"],
+        });
+        expect(signed.signedTxXdr).toBe("SIGNED_XDR");
+        const headers = fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+        expect(headers["X-TTL-Signature"]).toMatch(/^sha256=/);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    } finally {
+      repo.close();
     }
   });
 });

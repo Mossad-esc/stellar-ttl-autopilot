@@ -1,7 +1,7 @@
 import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
 import { SqliteRepository } from "../db/sqlite";
 import { AlertDispatcher } from "../notifications/dispatcher";
-import { buildContractInstanceKeyXdr } from "../rpc/keyResolver";
+import { buildContractCodeKeyXdr, buildContractInstanceKeyXdr } from "../rpc/keyResolver";
 import { RpcPool } from "../rpc/pool";
 import { EnvSecretKeySigner } from "../tx/signer";
 import { AutoSubmitter } from "../worker/autoSubmitter";
@@ -62,6 +62,7 @@ describe("AutoSubmitter", () => {
             events: [],
           }),
           sendTransaction: async () => ({ hash: "tx-hash-123", status: "PENDING" }),
+          getTransaction: async () => ({ status: "SUCCESS" }),
         };
         return fn(fakeServer as never);
       });
@@ -96,7 +97,7 @@ describe("AutoSubmitter", () => {
       expect(dry.dryRun).toBe(1);
       expect(repo.getDailySpendStroops("testnet")).toBe(0);
 
-      // 3. Real submit records action + spend_ledger
+      // 3. Real submit confirms on-chain and records action + spend_ledger
       const liveSubmitter = new AutoSubmitter(repo, rpcPool, {
         guardrails: {
           autoSignEnabled: true,
@@ -106,11 +107,141 @@ describe("AutoSubmitter", () => {
         },
         signer,
         feeStroops: "500",
+        confirmPollIntervalMs: 1,
       });
       const live = await liveSubmitter.processCandidates([target.id], []);
       expect(live.submitted).toBe(1);
+      expect(live.confirmed).toBe(1);
       expect(repo.getDailySpendStroops("testnet")).toBe(500);
+      expect(repo.listActions(5)[0]?.status).toBe("confirmed");
       expect(repo.listActions(5)[0]?.txHash).toBe("tx-hash-123");
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("handles sendTransaction ERROR, getTransaction FAILED, and increments sequence across batches", async () => {
+    const repo = new SqliteRepository(":memory:");
+    try {
+      const policy = repo.createPolicy({
+        name: "batch-policy",
+        warnLedgers: 1000,
+        criticalLedgers: 200,
+        autoExtendLedgers: 500,
+        targetTtlLedgers: 50000,
+        autoExtendEnabled: true,
+        maxBatchKeys: 1,
+      });
+      const t1 = repo.createTarget({
+        network: "testnet",
+        kind: "contract_instance",
+        contractId: CONTRACT_ID,
+        keyXdr: buildContractInstanceKeyXdr(CONTRACT_ID),
+        policyId: policy.id,
+      });
+      const t2 = repo.createTarget({
+        network: "testnet",
+        kind: "contract_code",
+        keyXdr: buildContractCodeKeyXdr("33".repeat(32)),
+        policyId: policy.id,
+      });
+
+      const kp = Keypair.random();
+      const signer = new EnvSecretKeySigner(kp.secret());
+      const rpcPool = new RpcPool({
+        testnet: ["https://mock.example"],
+        mainnet: [],
+        futurenet: [],
+      });
+
+      jest.spyOn(rpc, "assembleTransaction").mockImplementation(
+        (tx) =>
+          ({
+            build: () => tx,
+          }) as never,
+      );
+
+      const seenSequences: string[] = [];
+      let getAccountCalls = 0;
+
+      jest.spyOn(rpcPool, "execute").mockImplementation(async (_net, fn) => {
+        const fakeServer = {
+          getAccount: async (pub: string) => {
+            getAccountCalls += 1;
+            return new Account(pub, "100");
+          },
+          simulateTransaction: async () => ({
+            id: "sim-1",
+            latestLedger: 1000,
+            minResourceFee: "0",
+            transactionData: "",
+            events: [],
+          }),
+          sendTransaction: async (tx: { sequence: string }) => {
+            seenSequences.push(tx.sequence);
+            return { hash: `tx-${tx.sequence}`, status: "PENDING" };
+          },
+          getTransaction: async () => ({ status: "SUCCESS" }),
+        };
+        return fn(fakeServer as never);
+      });
+
+      const submitter = new AutoSubmitter(repo, rpcPool, {
+        guardrails: {
+          autoSignEnabled: true,
+          dryRun: false,
+          maxFeeStroopsPerTx: 10_000,
+          dailyXlmSpendCap: 10,
+        },
+        signer,
+        feeStroops: "200",
+        confirmPollIntervalMs: 1,
+      });
+
+      const multi = await submitter.processCandidates([t1.id, t2.id], []);
+      expect(multi.batchesProcessed).toBe(2);
+      expect(multi.confirmed).toBe(2);
+      expect(getAccountCalls).toBe(1);
+      expect(seenSequences).toEqual(["101", "102"]);
+
+      // sendTransaction ERROR should not record spend
+      jest.spyOn(rpcPool, "execute").mockImplementation(async (_net, fn) => {
+        const fakeServer = {
+          getAccount: async (pub: string) => new Account(pub, "200"),
+          simulateTransaction: async () => ({
+            id: "sim-1",
+            latestLedger: 1000,
+            minResourceFee: "0",
+            transactionData: "",
+            events: [],
+          }),
+          sendTransaction: async () => ({ hash: "tx-err", status: "ERROR" }),
+        };
+        return fn(fakeServer as never);
+      });
+      const errRes = await submitter.processCandidates([t1.id], []);
+      expect(errRes.failed).toBe(1);
+      expect(repo.getDailySpendStroops("testnet")).toBe(400);
+
+      // getTransaction FAILED should not record spend
+      jest.spyOn(rpcPool, "execute").mockImplementation(async (_net, fn) => {
+        const fakeServer = {
+          getAccount: async (pub: string) => new Account(pub, "200"),
+          simulateTransaction: async () => ({
+            id: "sim-1",
+            latestLedger: 1000,
+            minResourceFee: "0",
+            transactionData: "",
+            events: [],
+          }),
+          sendTransaction: async () => ({ hash: "tx-fail", status: "PENDING" }),
+          getTransaction: async () => ({ status: "FAILED" }),
+        };
+        return fn(fakeServer as never);
+      });
+      const failRes = await submitter.processCandidates([t1.id], []);
+      expect(failRes.failed).toBe(1);
+      expect(repo.getDailySpendStroops("testnet")).toBe(400);
     } finally {
       repo.close();
     }
