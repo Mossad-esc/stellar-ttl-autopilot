@@ -12,6 +12,7 @@ export interface OutboxWorkerOptions {
 export class OutboxWorker {
   private timer: NodeJS.Timeout | null = null;
   private inFlight = false;
+  private inFlightPromise: Promise<void> | null = null;
   private readonly intervalMs: number;
   private readonly batchSize: number;
 
@@ -38,18 +39,30 @@ export class OutboxWorker {
     }
   }
 
+  async drain(): Promise<void> {
+    this.stop();
+    if (this.inFlightPromise) {
+      await this.inFlightPromise;
+    }
+  }
+
   async tick(): Promise<void> {
     if (this.inFlight) return;
     this.inFlight = true;
-    try {
-      const summary = await this.dispatcher.flushDue(this.batchSize);
-      if (summary.attempted > 0) {
-        logger.info(summary, "Flushed alert outbox");
+    const run = (async () => {
+      try {
+        const summary = await this.dispatcher.flushDue(this.batchSize);
+        if (summary.attempted > 0) {
+          logger.info(summary, "Flushed alert outbox");
+        }
+      } catch (err) {
+        logger.error({ err }, "Alert outbox flush failed");
+      } finally {
+        this.inFlight = false;
+        this.inFlightPromise = null;
       }
-    } catch (err) {
-      logger.error({ err }, "Alert outbox flush failed");
-    } finally {
-      this.inFlight = false;
-    }
+    })();
+    this.inFlightPromise = run;
+    await run;
   }
 }

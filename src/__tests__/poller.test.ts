@@ -96,6 +96,12 @@ describe("TtlPoller & /api/v1/checks/run", () => {
 
       // Verify alerts were automatically enqueued for critical + archived targets
       expect(repo.listDueAlerts(10)).toHaveLength(2);
+
+      // Verify advisory lock skips concurrent poller execution and drain() resolves cleanly
+      jest.spyOn(repo, "withAdvisoryLock").mockResolvedValueOnce({ acquired: false });
+      const skipped = await poller.runOnce({ network: "testnet" });
+      expect(skipped.checked).toBe(0);
+      await poller.drain();
     } finally {
       repo.close();
     }

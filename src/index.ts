@@ -96,14 +96,17 @@ async function main(): Promise<void> {
     }
   });
 
+  let shuttingDown = false;
   function shutdown(signal: string): void {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, "Shutting down gracefully");
-    poller.stop();
-    outboxWorker.stop();
     server.close(() => {
-      void Promise.resolve(repo.close()).finally(() => {
-        process.exit(0);
-      });
+      void Promise.allSettled([poller.drain(), outboxWorker.drain()])
+        .then(() => repo.close())
+        .finally(() => {
+          process.exit(0);
+        });
     });
   }
 

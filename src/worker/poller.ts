@@ -32,6 +32,7 @@ export interface TtlPollerOptions {
 export class TtlPoller {
   private timer: NodeJS.Timeout | null = null;
   private inFlight = false;
+  private inFlightPromise: Promise<PollRunSummary> | null = null;
 
   constructor(
     private readonly repo: AutopilotRepository,
@@ -58,6 +59,13 @@ export class TtlPoller {
     }
   }
 
+  async drain(): Promise<void> {
+    this.stop();
+    if (this.inFlightPromise) {
+      await this.inFlightPromise;
+    }
+  }
+
   async runOnce(filter: ListTargetsFilter = {}): Promise<PollRunSummary> {
     if (this.inFlight) {
       logger.warn("Skipping TTL poll run because a previous run is still in progress");
@@ -72,7 +80,18 @@ export class TtlPoller {
     }
 
     this.inFlight = true;
-    const summary: PollRunSummary = {
+    const runPromise = this.runOnceLocked(filter);
+    this.inFlightPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      this.inFlight = false;
+      this.inFlightPromise = null;
+    }
+  }
+
+  private async runOnceLocked(filter: ListTargetsFilter): Promise<PollRunSummary> {
+    const emptySummary: PollRunSummary = {
       checked: 0,
       byStatus: { unknown: 0, ok: 0, warn: 0, critical: 0, archived: 0, expired_temporary: 0 },
       autoExtendCandidates: [],
@@ -81,7 +100,11 @@ export class TtlPoller {
       ranAt: new Date().toISOString(),
     };
 
-    try {
+    const lockRes = await this.repo.withAdvisoryLock("ttl_poller", async () => {
+      const summary: PollRunSummary = {
+        ...emptySummary,
+        byStatus: { ...emptySummary.byStatus },
+      };
       const targets = await this.repo.listTargets(filter);
       if (targets.length === 0) return summary;
 
@@ -192,8 +215,13 @@ export class TtlPoller {
       }
 
       return summary;
-    } finally {
-      this.inFlight = false;
+    });
+
+    if (!lockRes.acquired) {
+      logger.debug("Skipping TTL poll run because advisory lock ttl_poller is held");
+      return emptySummary;
     }
+
+    return lockRes.result ?? emptySummary;
   }
 }

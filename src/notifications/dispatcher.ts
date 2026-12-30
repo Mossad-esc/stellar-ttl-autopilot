@@ -108,40 +108,52 @@ export class AlertDispatcher {
   }
 
   async flushDue(limit = 50): Promise<DispatchSummary> {
-    const summary: DispatchSummary = { attempted: 0, delivered: 0, retried: 0, deadLettered: 0 };
-    const due = await this.repo.listDueAlerts(limit);
+    const empty: DispatchSummary = { attempted: 0, delivered: 0, retried: 0, deadLettered: 0 };
+    const lockRes = await this.repo.withAdvisoryLock("alert_outbox", async () => {
+      const summary: DispatchSummary = { ...empty };
+      const due = await this.repo.listDueAlerts(limit);
 
-    for (const item of due) {
-      summary.attempted += 1;
-      const channel = await this.repo.getChannel(item.channelId);
-      if (!channel) {
-        await this.repo.markAlertFailure(item.id, "Channel no longer exists", 0, true);
-        summary.deadLettered += 1;
-        continue;
-      }
-
-      try {
-        const notifier =
-          this.customNotifiers.get(channel.id) ??
-          buildNotifier(channel, this.emailTransport, this.defaultEmailFrom);
-        await notifier.send(item.payload);
-        await this.repo.markAlertDelivered(item.id);
-        summary.delivered += 1;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "Delivery failed";
-        const nextAttempt = item.attempts + 1;
-        const deadLetter = nextAttempt >= item.maxRetries;
-        const backoffMs = this.baseBackoffMs * 2 ** item.attempts;
-        await this.repo.markAlertFailure(item.id, message, backoffMs, deadLetter);
-        if (deadLetter) {
+      for (const item of due) {
+        summary.attempted += 1;
+        const channel = await this.repo.getChannel(item.channelId);
+        if (!channel) {
+          await this.repo.markAlertFailure(item.id, "Channel no longer exists", 0, true);
           summary.deadLettered += 1;
-          logger.error({ alertId: item.id, channelId: channel.id, message }, "Alert dead-lettered");
-        } else {
-          summary.retried += 1;
+          continue;
+        }
+
+        try {
+          const notifier =
+            this.customNotifiers.get(channel.id) ??
+            buildNotifier(channel, this.emailTransport, this.defaultEmailFrom);
+          await notifier.send(item.payload);
+          await this.repo.markAlertDelivered(item.id);
+          summary.delivered += 1;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Delivery failed";
+          const nextAttempt = item.attempts + 1;
+          const deadLetter = nextAttempt >= item.maxRetries;
+          const backoffMs = this.baseBackoffMs * 2 ** item.attempts;
+          await this.repo.markAlertFailure(item.id, message, backoffMs, deadLetter);
+          if (deadLetter) {
+            summary.deadLettered += 1;
+            logger.error(
+              { alertId: item.id, channelId: channel.id, message },
+              "Alert dead-lettered",
+            );
+          } else {
+            summary.retried += 1;
+          }
         }
       }
-    }
 
-    return summary;
+      return summary;
+    });
+
+    if (!lockRes.acquired) {
+      logger.debug("Skipping outbox flush because advisory lock alert_outbox is held");
+      return empty;
+    }
+    return lockRes.result ?? empty;
   }
 }

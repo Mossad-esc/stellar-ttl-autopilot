@@ -9,6 +9,7 @@ import { signWebhookPayload, WebhookNotifier } from "../notifications/channels/w
 import { AlertDispatcher } from "../notifications/dispatcher";
 import type { AlertEvent } from "../notifications/types";
 import { RpcPool } from "../rpc/pool";
+import { OutboxWorker } from "../worker/outbox";
 
 const sampleEvent: AlertEvent = {
   id: "evt-1",
@@ -125,6 +126,12 @@ describe("AlertDispatcher, outbox dedup, DLQ, and API", () => {
       expect(retryRes.status).toBe(200);
       expect(retryRes.body.data.status).toBe("pending");
       expect(retryRes.body.data.attempts).toBe(0);
+
+      // OutboxWorker ticks and drains cleanly
+      const worker = new OutboxWorker(dispatcher, { intervalMs: 60_000, batchSize: 10 });
+      worker.start();
+      await worker.tick();
+      await worker.drain();
     } finally {
       repo.close();
     }
